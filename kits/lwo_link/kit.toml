@@ -160,7 +160,7 @@ save = true
 
 [[panel.button]]
 label = "Export Source MaterialX"
-command = "operandi.lwoLink action:sourceMaterialX"
+command = "operandi.lwFile action:sourceMaterialX"
 
 [[panel]]
 id = "bake"
@@ -235,7 +235,7 @@ save = true
 [[panel.button]]
 section = "Output"
 label = "Bake Current Material"
-command = "operandi.lwoLink action:bake background:true"
+command = "operandi.lwFile action:bake background:true"
 
 [[panel]]
 id = "scene"
@@ -258,12 +258,12 @@ save = true
 
 [[panel.button]]
 label = "Save Selected Transforms"
-command = "operandi.lwoLink action:sceneCopy"
+command = "operandi.lwFile action:sceneCopy"
 
 # UIC-116, UIC-160. The same source and fresh destination fields serve both buttons.
 [[panel.button]]
 label = "Save Selected Rig Edits"
-command = "operandi.lwoLink action:rigCopy"
+command = "operandi.lwFile action:rigCopy"
 
 # UIC-03, UIC-04, UIC-96, UIC-116, UIC-160. Both files are inputs.
 [[panel]]
