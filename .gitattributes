@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Preserve the exact kit payload on Windows and Unix checkouts.
+kits/lwo_link/** -text

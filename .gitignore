@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+*.opkit
+*.opscene
+*.lwo
+*.lws
+*.mdd
+*.lwobs
+*.lwack
+*.lwnote
+*.lwstop
+development/
+target/
