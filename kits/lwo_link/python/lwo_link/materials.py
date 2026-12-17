@@ -9,6 +9,7 @@ Send checks that Operandi's LWO3 export kept the original network.
 import copy
 import json
 
+from . import shading
 from .lwo3 import LinkError, digest
 
 ARCHIVE = "LWO3.SURF.v1."
@@ -208,5 +209,4 @@ def apply(host, plans):
 def approximate(notes):
     """Whether Operandi's export replaced an archived network with an
     approximation (its own notes say so)."""
-    return any(("unsupported" in n and "No archived LWO3 surface" not in n)
-               or "omitted from conversion" in n for n in notes)
+    return bool(shading.material_losses(notes))

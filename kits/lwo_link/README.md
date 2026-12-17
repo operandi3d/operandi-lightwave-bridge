@@ -43,6 +43,10 @@ Suppose a character and a hat have separate links. Attach both to the same saved
 | Assigned existing faces to different surfaces | **Send Surface Assignments**. Only the face assignments change. Point moves and shader edits remain pending. |
 | Added or removed geometry on a simple prop, split faces or changed polygon type | **Send Model Changes**. Check the point and face counts. This sends geometry on all selected links, including assignments and the UVs needed by rebuilt layers. |
 
+**Check Changes** names maps that differ, including a UV, weight or morph map present in only one file. It also flags color, custom normal and part records that differ. These records stay with the Layout model. Re-encoding a color or normal map can cause a warning even if its appearance is unchanged. Edge creases stay in Operandi, so check the silhouette in Layout.
+
+When the exporter would replace a procedural texture with a flat value or drop a shader input, the kit blocks sending materials and reports the reason. You can still send geometry alone and keep both versions of the shader for review.
+
 The last two buttons ignore the Channels field. Both use the existing Layout surface names and keep the Layout shaders, textures and clip table. Keep at least one face assigned to every previously used surface and use the same set of names. Geometry ownership also covers face assignments.
 
 Changing point counts or faces requires the saved shot, the same layers and pivots, and matching UV map names. Use a plain mesh in its modeling pose. A rebuilt layer with weights, morphs, custom normals, colors, part tags or other data tied to the original mesh can block the send. The kit checks uses of the layer for bones, morph targets, caches and unsupported mesh plug-ins. A conflict or failed check stops the whole send. Keep the existing link and resolve the reported issue before trying again.

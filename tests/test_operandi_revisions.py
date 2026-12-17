@@ -1,13 +1,12 @@
 """Optional real editor test. Set OPERANDI_MCP to a Python-enabled host binary."""
-import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
 import unittest
 
-HOST = os.environ.get("OPERANDI_MCP")
-KIT = Path(__file__).resolve().parents[1] / "kits" / "lwo_link" / "python"
+from host_recipe import HOST, run_recipe
+
+TAGS = """
+def tags():
+    return [op.tag(item, link.TAG) for item in ids]
+"""
 
 UPDATE = """
 points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
@@ -158,32 +157,5 @@ assert mesh["points"][1][0] == 1.5 and mesh["materials"] == ["Silver", "Gold"]
 @unittest.skipUnless(HOST, "Set OPERANDI_MCP to check actual exports, undo and native reopen")
 class EditorTests(unittest.TestCase):
     def test_two_real_meshes_and_a_native_save(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder).resolve()
-            setup = """
-import sys, json
-from pathlib import Path
-import operandi as op
-sys.dont_write_bytecode = True
-sys.path.insert(0, %r)
-from lwo_link import object_link as link
-root = Path(%r)
-def tags():
-    return [op.tag(item, link.TAG) for item in ids]
-""" % (str(KIT), str(root))
-            scene = str(root / "Result.opscene")
-            recipe = root / "test.json"
-            recipe.write_text(json.dumps([
-                {"tool": "python_run", "arguments": {"code": setup + UPDATE}},
-                {"tool": "scene_save", "arguments": {"path": scene}},
-                {"tool": "scene_load", "arguments": {"path": scene}},
-                {"tool": "python_run", "arguments": {"code": setup + REOPEN}},
-                {"tool": "python_run", "arguments": {"code": setup + PAIRED}},
-                {"tool": "python_run", "arguments": {"code": setup + ASSIGN}},
-            ]))
-            result = subprocess.run([HOST, "--recipe", str(recipe)], capture_output=True,
-                                    env=dict(os.environ, OPERANDI_DEV_DATA=folder), text=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            rows = [json.loads(line) for line in result.stdout.splitlines()]
-            self.assertEqual(len(rows), 6)
-            self.assertTrue(all(row["ok"] for row in rows), result.stdout)
+        run_recipe(self, TAGS + UPDATE, "scene_save", "scene_load",
+                   TAGS + REOPEN, TAGS + PAIRED, ASSIGN)

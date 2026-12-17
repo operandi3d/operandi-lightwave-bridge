@@ -1,7 +1,7 @@
 """Publish selected object edits against one snapshot of a saved Layout shot."""
 import os
 
-from . import files, lwo3, object_link as link, shot, sync, topology
+from . import files, lwo3, object_link as link, shading, shot, sync, topology
 from .lwo3 import LinkError
 
 RECHECK = "Use Check Changes on the current selection before sending these models"
@@ -127,12 +127,14 @@ class Revision:
 
     def inspect(self, host, record, action, channels, replace):
         raw = self.batch.read(record.object)
-        remote = lwo3.inspect(raw)
+        saved = lwo3.Object(raw)
+        remote = saved.hashes
         if remote["topology"] != record.remote["topology"]:
             raise LinkError("Layout changed topology or surface assignments. Keep both files "
                             "and review the Layout model separately")
         data, notes = link.export(host, record)
-        local, native_only = link.inspect_local(host, record, data)
+        exported = lwo3.Object(data)
+        local, native_only = link.inspect_local(host, record, exported)
         self.inputs.append((lwo3.digest(data), native_only))
         self.summary.append("%s — revision %d, %d layer(s), %d shot use(s)" %
                             (record.object, record.revision, len(record.ids), len(record.targets)))
@@ -142,6 +144,13 @@ class Revision:
         summary = record.summary(local, remote)
         if not changed_topology or summary != "up to date":
             self.summary.append(summary)
+        if action == "status":
+            self.summary.extend(shading.crease_notes(host, record.ids))
+            self.summary.extend(shading.differences(exported, saved))
+            if record.change("materials", local, remote) != "clean":
+                self.summary.extend("Material transfer blocked. " + note
+                                    for note in shading.material_losses(notes))
+        del exported, saved
         if changed_topology:
             if action == "send":
                 raise LinkError("Topology or assignments changed. Use Check Changes, then "
