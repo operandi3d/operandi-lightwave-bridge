@@ -406,5 +406,48 @@ class SampledRigTests(unittest.TestCase):
         self.assertAlmostEqual(keys[1]["value"], 3.1 - 2 * math.pi)
 
 
+class ShotReviewTests(unittest.TestCase):
+    def item(self, joint=False, keys=1):
+        curve = {"keys": [{"time": t * 100, "value": float(t)} for t in range(keys)]}
+        return {"joint": joint, "channels": {"rot.Y": {"curve": curve, "rest": 0.0}},
+                "transform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0] * 3,
+                              "scale": [1.0] * 3},
+                "pivot": {"position": [0.0] * 3, "rotation": [0.0] * 3}}
+
+    def test_values_split_into_transforms_rig_and_animation(self):
+        from lwo_link import review
+        groups, tracks = review.split(self.item())
+        self.assertIn("rot.Y", groups["transforms"])
+        self.assertEqual(tracks["keyed"], [])
+        groups, tracks = review.split(self.item(keys=2))
+        self.assertIn("rot.Y", groups["animation"])
+        self.assertEqual(groups["transforms"]["@rest"], {"rot.Y": 0.0})
+        groups, _ = review.split(self.item(joint=True))
+        self.assertIn("pos.X", groups["rig"])
+        self.assertNotIn("pos.X", groups["transforms"])
+
+    def test_changes_respect_owners(self):
+        from lwo_link import review
+        base = {"local": "a", "remote": "b"}
+        self.assertEqual(review.change(base, "a", "b", "shared"), "clean")
+        self.assertEqual(review.change(base, "x", "b", "shared"), "edited:operandi")
+        self.assertEqual(review.change(base, "x", "b", "layout"), "nonOwner:operandi")
+        self.assertEqual(review.change(base, "x", "y", "operandi"), "both")
+
+    def test_choices_need_the_editing_side_and_resolve_for_conflicts(self):
+        from lwo_link import review
+        from lwo_link.lwo3 import LinkError
+
+        class R(object):
+            changes = ["edited:layout", "both", "clean"]
+        self.assertEqual(review.choices(R, "", "transforms", False), {0: "layout"})
+        for send, receive, resolve in (("transforms", "", False), ("", "animation", False),
+                                       ("", "rig", False), ("", "transforms", True),
+                                       ("", "", False), ("rig", "rig", True)):
+            with self.assertRaises(LinkError):
+                review.choices(R, send, receive, resolve)
+        self.assertEqual(review.choices(R, "rig", "", True), {1: "operandi"})
+
+
 if __name__ == "__main__":
     unittest.main()

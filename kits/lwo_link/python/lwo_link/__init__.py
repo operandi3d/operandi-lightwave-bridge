@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import sampled, sync
+from . import review, sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -9,9 +9,11 @@ PANELS = {"create": "create", "import": "connect", "reconnect": "connect",
           "checkpoint": "connect", "owners": "owners", "ownOperandi": "owners",
           "ownLayout": "owners", "shareOwnership": "owners",
           "sampledRig": "sampled", "pair": "sync", "check": "sync", "stop": "sync",
-          "apply": "sync", "resolve": "sync", "rollback": "sync", "shotCheck": "shot"}
+          "apply": "sync", "resolve": "sync", "rollback": "sync", "shotCheck": "shot",
+          "shotApply": "shot", "shotResolve": "shot", "shotOwnOperandi": "shot",
+          "shotOwnLayout": "shot", "shotShare": "shot"}
 # Panels whose work hasn't moved into the kit yet.
-LATER = ("shotCheck",)
+LATER = ()
 SYNC = ("pair", "check", "stop", "apply", "resolve", "rollback")
 
 
@@ -36,6 +38,9 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
     try:
         if action == "sampledRig":
             message = sampled.run(operandi, shot or "", file or "")
+        elif action.startswith("shot"):
+            message = review.run(operandi, action, shot or "", send or "", receive or "",
+                                 channels or "")
         elif action in SYNC:
             message = sync.run(operandi, action, file or "", send or "", receive or "")
         else:
