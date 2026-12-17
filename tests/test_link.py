@@ -17,7 +17,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "kits", "lwo_link", "python"))
 
-from lwo_link import layers, lwo3, materials  # noqa: E402
+from lwo_link import layers, lwo3, materials, sync  # noqa: E402
 from lwo_link import object_link as link  # noqa: E402
 from lwo_link.lwo3 import LinkError  # noqa: E402
 
@@ -265,6 +265,31 @@ def material(name, color, archive=True, texture=None):
                                               "subsurface_uses_diffuse": False}),
                     }}
     return {"group": group, "layers": [mat], "images": {}, "locators": {}}
+
+
+class SyncDecisionTests(unittest.TestCase):
+    CHANGES = {"geometry": "edited:operandi", "materials": "edited:layout", "uv": "both"}
+
+    def test_each_channel_comes_from_the_side_that_edited_it(self):
+        self.assertEqual(sync.decisions(self.CHANGES, "geometry", "materials", False),
+                         {"geometry": "operandi", "materials": "layout"})
+        with self.assertRaisesRegex(LinkError, "side that edited materials"):
+            sync.decisions(self.CHANGES, "materials", "", False)
+
+    def test_a_conflict_needs_resolve(self):
+        with self.assertRaisesRegex(LinkError, "Resolve the uv conflict"):
+            sync.decisions(self.CHANGES, "uv", "", False)
+        self.assertEqual(sync.decisions(self.CHANGES, "", "uv", True), {"uv": "layout"})
+        with self.assertRaisesRegex(LinkError, "No selected conflicts"):
+            sync.decisions(self.CHANGES, "geometry", "", True)
+
+    def test_unchanged_repeated_and_empty_choices_are_refused(self):
+        with self.assertRaisesRegex(LinkError, "weights is unchanged"):
+            sync.decisions(self.CHANGES, "weights", "", False)
+        with self.assertRaisesRegex(LinkError, "only one source"):
+            sync.decisions(self.CHANGES, "uv", "uv", True)
+        with self.assertRaisesRegex(LinkError, "at least one"):
+            sync.decisions(self.CHANGES, "", " ", False)
 
 
 class MaterialTests(unittest.TestCase):

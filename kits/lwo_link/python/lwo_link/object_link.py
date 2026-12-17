@@ -451,6 +451,18 @@ def update(host, action, file, shot_path, channels, replace, batch):
         if shot_path:
             commit(host, link, batch)
         return "No changes. " + link.status(local, remote)
+    summary, after_local, after_remote = transfer(
+        host, link, action, changed, batch, raw, path, (data, notes, local, native_only))
+    commit(host, link, batch)
+    return "%s %s. %s%s" % ("Sent" if action == "send" else "Received", ", ".join(changed),
+                            link.status(after_local, after_remote), summary)
+
+
+def transfer(host, link, action, changed, batch, raw, path, here):
+    """Moves the changed channels one way and advances the link; nothing
+    is published or saved yet. `here` is (export, its notes, its
+    fingerprints, native-only material edit). Gives (note, local, remote)."""
+    data, notes, local, native_only = here
     _not_yet(changed)
     material_edit = "materials" in changed
     if action == "send" and material_edit and native_only:
@@ -470,21 +482,19 @@ def update(host, action, file, shot_path, channels, replace, batch):
         # Check the files are unchanged before touching the meshes.
         batch.publish()
         receive(host, link, path, changed)
-        after_local, after_remote = lwo3.inspect(export(host, link)[0]), remote
+        after_local, after_remote = lwo3.inspect(export(host, link)[0]), lwo3.inspect(raw)
     for key in changed:
         link.local[key] = after_local[key]
         link.remote[key] = after_remote[key]
     if material_edit:
         link.native_materials = materials.fingerprint(host, materials.used_tags(host, link.ids))
     link.advance(changed)
-    commit(host, link, batch)
-    summary = "%s %s. %s" % ("Sent" if action == "send" else "Received",
-                             ", ".join(changed), link.status(after_local, after_remote))
+    note = ""
     if material_edit and action == "receive":
-        summary += " Surface values are approximate. The scene smoothing angle stays local."
+        note = " Surface values are approximate. The scene smoothing angle stays local."
     if material_edit and action == "send":
-        summary += "".join(" " + n.strip().rstrip(".") + "." for n in notes if n.strip())
-    return summary
+        note = "".join(" " + n.strip().rstrip(".") + "." for n in notes if n.strip())
+    return note, after_local, after_remote
 
 
 def owners(host, action, channels):

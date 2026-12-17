@@ -18,7 +18,7 @@ path = "python"
 name = "link"
 label = "LWO Link"
 description = "Create, check and transfer an LWO3 object link."
-args = ["action", "file", "shot", "channels", "replace"]
+args = ["action", "file", "shot", "channels", "replace", "send", "receive"]
 
 [[menu]]
 path = "LWO Link/Create Link…"

@@ -1,6 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
+from . import sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -10,8 +11,8 @@ PANELS = {"create": "create", "import": "connect", "reconnect": "connect",
           "sampledRig": "sampled", "pair": "sync", "check": "sync", "stop": "sync",
           "apply": "sync", "resolve": "sync", "rollback": "sync", "shotCheck": "shot"}
 # Panels whose work hasn't moved into the kit yet.
-LATER = ("sampledRig", "pair", "check", "stop", "apply", "resolve", "rollback",
-         "shotCheck")
+LATER = ("sampledRig", "shotCheck")
+SYNC = ("pair", "check", "stop", "apply", "resolve", "rollback")
 
 
 def start(kit):
@@ -22,8 +23,10 @@ def stop():
     pass
 
 
-def link(action="", file="", shot="", channels="geometry", replace="false"):
-    """lwo_link.link action:<action> [file:] [shot:] [channels:] [replace:]"""
+def link(action="", file="", shot="", channels="geometry", replace="false", send="",
+         receive=""):
+    """lwo_link.link action:<action> [file:] [shot:] [channels:] [replace:]
+    [send:] [receive:]"""
     import operandi  # inside Operandi only; the other modules test without it
     panel = "%s.%s" % (KIT, PANELS.get(action, "transfer"))
     if action in LATER:
@@ -31,8 +34,11 @@ def link(action="", file="", shot="", channels="geometry", replace="false"):
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
-        message = run(operandi, action, file or "", shot or "", channels or "",
-                      str(replace).lower() in ("true", "1", "yes"))
+        if action in SYNC:
+            message = sync.run(operandi, action, file or "", send or "", receive or "")
+        else:
+            message = run(operandi, action, file or "", shot or "", channels or "",
+                          str(replace).lower() in ("true", "1", "yes"))
     except (LinkError, operandi.CommandError) as e:
         operandi.panel_set(panel, "status", str(e))
         raise
