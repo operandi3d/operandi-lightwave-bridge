@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.2.0"
+version = "0.2.1"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
@@ -81,7 +81,7 @@ save = true
 key = "mode"
 label = "Send As"
 kind = "choice"
-choices = ["Linked base model", "Frozen shape", "Editable skeleton", "Baked motion"]
+choices = ["Linked base model", "Frozen shape", "Editable skeleton", "Baked motion", "Frame copies"]
 default = 0
 
 [[panel.button]]

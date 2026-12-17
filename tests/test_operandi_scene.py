@@ -170,15 +170,27 @@ import struct
 manifest = json.loads((root / "Wheel.json").read_text())
 assert (manifest["first"], manifest["last"], manifest["fps"]) == (3, 7, 24)
 assert len(manifest["caches"]) == 2
+assert manifest["replay_percent"] == 100
 assert manifest["caches"][0]["layout_item"] == "10000000:1"
 data = (root / manifest["caches"][0]["file"]).read_bytes()
 assert len(data) == 268 and struct.unpack_from(">II", data) == (5, 4)
+shots = root / "Render.lws"
+assert "5 numbered" in new_scene.run(op, "sceneCheck", str(shots), "4")
+new_scene.run(op, "sceneWrite", str(shots), "4")
+assert op.history() == history and op.anim_get(child)["time"] == before
+assert op.tag(child, link.TAG) == tag and op.tag(parent, link.TAG) == tag
 for frame in range(3,8):
     entries = op.scene_snapshot(geometry=[child], time=frame/24, matrices="none")["meshes"]
     points = next(m["points"] for m in entries if m["id"] == child)
     expected = b"".join(struct.pack(">fff", x, y, -z) for x, y, z in points)
     start = 28 + (frame-3)*48
     assert data[start:start+48] == expected, frame
+    path = root / f"Render-{frame:04d}.lws"
+    lines = path.read_text().splitlines()
+    for field in ["FirstFrame", "LastFrame", "PreviewFirstFrame", "PreviewLastFrame", "CurrentFrame"]:
+        assert f"{field} {frame}" in lines
+    saved = op.file_meshes(path.with_suffix(".lwo"))["meshes"][0]
+    assert all(abs(x-y) < 1e-6 for a,b in zip(saved["points"],points) for x,y in zip(a,b))
     if frame in (3, 5, 7):
         assert abs(points[1][2] - (frame-3)/8) < 1e-6
 

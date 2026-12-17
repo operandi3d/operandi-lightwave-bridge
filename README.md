@@ -10,7 +10,7 @@ For a packaged preview, choose **System → Install Kit…** and open the `.opki
 
 ### Start with a model in Operandi
 
-1. Select your meshes and any cameras or lights you want. Choose **Kits → LWO Link → New Layout Scene…**. Pick a new `.lws` and choose **Linked base model**. [Check the other modes](kits/lwo_link/README.md#new-layout-scene) for a frozen shape, an editable skeleton or motion finished in Operandi.
+1. Select your meshes and any cameras or lights you want. Choose **Kits → LWO Link → New Layout Scene…**. Pick a new `.lws` and choose **Linked base model**. [Check the other modes](kits/lwo_link/README.md#new-layout-scene) for a frozen shape, an editable skeleton or motion finished in Operandi. For a Mac batch render, use **Frame copies** to avoid the [MD Reader exit crash](kits/lwo_link/README.md#render-motion-finished-in-operandi).
 2. Click **Check New Scene**. Review the layers, placement parents, conversion notes and output paths, then **Write New Scene**. Save the Operandi document. Open the new shot in Layout.
 3. After editing in Layout, save the shot and any changed objects. After Save As, use **Import or Reconnect… → Reconnect Selected Link** with the new shot. In Operandi select just the linked meshes. Use **Transfer Changes… → Check Changes** and [send the model edits](kits/lwo_link/README.md#update-models-in-a-saved-layout-shot). Open the resulting shot separately in Layout.
 

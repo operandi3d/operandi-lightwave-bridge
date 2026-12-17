@@ -2,7 +2,8 @@
 from . import scene_package
 from .lwo3 import LinkError
 
-MODES = ("Linked base model", "Frozen shape", "Editable skeleton", "Baked motion")
+MOTION = ("Baked motion", "Frame copies")
+MODES = ("Linked base model", "Frozen shape", "Editable skeleton", *MOTION)
 ACTIONS = ("sceneCheck", "sceneWrite", "sceneCancel")
 RECHECK = "Check the new scene again after changing its destination, selection or contents"
 _review = None
@@ -23,7 +24,7 @@ def _selected(items, mode):
     if mode == "Editable skeleton" and len(meshes) != 1:
         raise LinkError("Select one skinned mesh for the editable skeleton")
     included = set(selected)
-    if mode == "Baked motion":
+    if mode in MOTION:
         # Don't let an unselected default camera override the artist's choice.
         for kind in ("camera", "light"):
             if not any(by_id[i]["kind"] == kind for i in selected):
@@ -49,7 +50,7 @@ def _report(plan, mode, items, scope):
         names_sent = [e["name"] for e in items if e["kind"] == kind and e["id"] in scope]
         if names_sent:
             lines.append(kind.capitalize() + " — " + ", ".join(names_sent))
-        elif mode == "Baked motion":
+        elif mode in MOTION:
             lines.append(f"No {kind} in this export. Set one up in Layout before rendering.")
     if mode == "Frozen shape":
         lines.append("The current evaluated shape stays fixed. Item motion is retained. "
@@ -59,7 +60,13 @@ def _report(plan, mode, items, scope):
     if plan.caches:
         total = sum(cache["bytes"] for cache in plan.caches)
         lines.append(f"{len(plan.caches)} point cache(s), {total:,} bytes. "
-                     "Attach each cache in Layout with MD Reader using the companion JSON.")
+                     "Attach each cache in Layout using the companion JSON. "
+                     "Mac Layout and ScreamerNet can crash on exit with MD Reader. Use Frame copies on Mac.")
+    if plan.frames:
+        total = sum(len(data) for _, data in plan.batch.outputs)
+        lines.append(f"{len(plan.frames)} numbered LWS and LWO3 pairs, {total:,} bytes. "
+                     f"Last shot  {plan.frames[-1][0].name}. Render each shot at its own frame. "
+                     "Deformation is fixed within the frame.")
     if plan.record:
         lines.append("The selected models and any mesh parents will share one object link.")
     return "\n".join(lines + list(dict.fromkeys(plan.notes)))
@@ -82,7 +89,7 @@ def run(host, action, shot, mode):
         host, shot, scene_items=scope,
         skeleton=meshes[0] if mode == "Editable skeleton" else None,
         link=mode in ("Linked base model", "Editable skeleton"),
-        cache_ids=None if mode == "Baked motion" else ())
+        cache_ids=None if mode == "Baked motion" else (), frames=mode == "Frame copies")
     signature = (mode, scope, meshes, plan.signature())
     if action == "sceneCheck":
         _review = signature
@@ -90,6 +97,9 @@ def run(host, action, shot, mode):
     if action != "sceneWrite" or previous != signature:
         raise LinkError(RECHECK)
     plan.publish(host)
+    if plan.frames:
+        return (f"Wrote {len(plan.frames)} separate shots. Render each at its own frame.\n"
+                f"First shot  {plan.scene}\nLast shot  {plan.frames[-1][0]}")
     note = ("Save your Operandi document to keep the link. Select just the linked meshes for updates."
             if plan.record else "Existing links kept.")
     if plan.caches:

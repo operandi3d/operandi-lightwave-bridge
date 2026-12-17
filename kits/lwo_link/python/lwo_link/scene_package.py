@@ -7,7 +7,7 @@ import re
 import struct
 import tempfile
 
-from . import files, layers, lwo3, materials, object_link, rig, shading, shot
+from . import files, frame_copies, layers, lwo3, materials, object_link, rig, shading, shot
 from .lwo3 import LinkError
 
 MDD_LIMIT = 256 * 1024 * 1024
@@ -205,8 +205,23 @@ def _with_export_frame(host, item, enabled, work):
             host.run("operandi.time.keyTime", frame=state["keyTime"])
 
 
+def _frame_set(batch, path, original, old, mapping, lwo, samples, first, last):
+    chunks = lwo3.read(lwo[12:])
+    frames = []
+    for frame in range(first, last + 1):
+        scene, model = frame_copies.paths(path, frame)
+        shot_data = frame_copies.at_frame(original, frame)
+        shot_data, _ = _rewrite_loads(shot_data, old, model, old.parent, mapping)
+        batch.add(str(model), frame_copies.model_at(chunks, samples, frame - first))
+        batch.add(str(scene), shot_data)
+        frames.append((scene, model))
+    if sum(len(data) for _, data in batch.outputs) > frame_copies.MAX_BYTES:
+        raise LinkError("Frame copies exceed 256 MiB. Shorten the scene range")
+    return frames
+
+
 def prepare_scene(host, scene_path, *, scene_items=None, mesh_ids=None, cache_ids=(), link=True,
-                  skeleton=None):
+                  skeleton=None, frames=False):
     """Stage the model, shot and optional point caches without publishing files.
 
     Use *link=False* for finished deformation. Its .json maps each cache to
@@ -219,7 +234,7 @@ def prepare_scene(host, scene_path, *, scene_items=None, mesh_ids=None, cache_id
     entries = _validate_scope(host.items(), scene_items)
     # None bakes every polygon layer, including parents. Empty parents are
     # exported as nulls. They have no points to cache.
-    bake_all = cache_ids is None
+    bake_all = frames or cache_ids is None
     pending_caches = set(cache_ids or ())
     if skeleton is not None and not link:
         raise LinkError("An editable skeleton requires a linked model")
@@ -245,7 +260,13 @@ def prepare_scene(host, scene_path, *, scene_items=None, mesh_ids=None, cache_id
                 host, folder, entries, ids, mesh_ids)
             revised, targets = _rewrite_loads(original, old, companion, folder, mapping)
             notes.extend(shading.crease_notes(host, model_ids))
-            batch.add(str(companion), lwo)
+            first, last, fps = _range(original)
+            if first < last and any("first 10,000 frames only" in note for note in notes):
+                raise LinkError("Item motion was truncated. Choose a shorter scene range")
+            if frames:
+                frame_copies.check_size(last - first + 1, revised, lwo)
+            else:
+                batch.add(str(companion), lwo)
             if link:
                 layers.verify_base(host, model_ids, staged)
                 record = object_link.Link(
@@ -256,7 +277,6 @@ def prepare_scene(host, scene_path, *, scene_items=None, mesh_ids=None, cache_id
                 record.native_materials = materials.fingerprint(host, materials.used_tags(host, model_ids))
             else:
                 record = None
-            first, last, fps = _range(original)
             if skeleton is not None:
                 if skeleton not in model_ids:
                     raise LinkError("Include the skinned mesh in the exported scene")
@@ -275,21 +295,27 @@ def prepare_scene(host, scene_path, *, scene_items=None, mesh_ids=None, cache_id
                                  "weights, reassign them in Layout or export a new skeleton.")
             if not pending_caches <= set(model_ids):
                 raise LinkError("Every cached mesh must be exported in the scene")
-            caches = []
+            caches, samples = [], {}
             for layer, item in enumerate(model_ids, start=1):
                 if not bake_all and item not in pending_caches:
                     continue
                 name = f"{target.stem}-layer-{layer}.mdd"
                 data = _bake(host, folder / name, item, local[layer]["points"], first, last, fps)
+                if frames:
+                    samples[layer] = data
+                    continue
                 batch.add(str(target.with_name(name)), data)
                 caches.append({"file": name, "layout_item": targets[layer], "bytes": len(data)})
+            if frames:
+                pairs = _frame_set(batch, target, original, old, mapping, lwo, samples, first, last)
+                return Prepared(batch, record, *pairs[0], model_ids, targets,
+                                notes, caches, first, last, fps, pairs)
             if caches:
                 manifest = {"first": first, "last": last, "fps": fps, "caches": caches,
                             "reader": "MD Reader", "space": "Object Space", "up": "Y-up",
-                            "mapping": "Point Order", "units": "Meter", "frame_offset": 0}
+                            "mapping": "Point Order", "units": "Meter", "frame_offset": 0,
+                            "replay_percent": 100, "end_behavior": "Stop"}
                 batch.add(str(target.with_suffix(".json")), json.dumps(manifest, indent=2).encode() + b"\n")
-            if first < last and any("first 10,000 frames only" in note for note in notes):
-                raise LinkError("Item motion was truncated. Choose a shorter scene range")
             batch.add(str(target), revised)
             return Prepared(batch, record, target, companion, model_ids, targets,
                             notes, caches, first, last, fps)
@@ -298,13 +324,15 @@ def prepare_scene(host, scene_path, *, scene_items=None, mesh_ids=None, cache_id
 
 
 class Prepared:
-    def __init__(self, batch, record, scene, companion, ids, targets, notes, caches, first, last, fps):
+    def __init__(self, batch, record, scene, companion, ids, targets, notes, caches, first, last, fps,
+                 frames=()):
         self.batch = batch
         self.record = record
         self.ids = ids
         self.targets = targets
         self.scene, self.object = scene, companion
         self.notes, self.caches = notes, caches
+        self.frames = frames
         self.first, self.last, self.fps = first, last, fps
 
     def signature(self):
@@ -315,9 +343,10 @@ class Prepared:
 
     def publish(self, host):
         def bind():
-            actual = shot.targets(self.scene.read_bytes(), self.object, self.scene.parent)
-            if actual != sorted(self.targets.values()):
-                raise LinkError("Published scene uses unexpected object layers")
+            for scene, model in self.frames or [(self.scene, self.object)]:
+                actual = shot.targets(scene.read_bytes(), model, scene.parent)
+                if actual != sorted(self.targets.values()):
+                    raise LinkError("Published scene uses unexpected object layers")
             if self.record:
                 object_link.save(host, self.record)
 

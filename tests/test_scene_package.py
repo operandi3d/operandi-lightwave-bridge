@@ -1,5 +1,6 @@
 """Scene and companion object publication with generated layers."""
 from contextlib import contextmanager
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 KIT = ROOT.parent / "kits" / "lwo_link" / "python"
 sys.path.insert(0, str(KIT))
 import lwo_link
-from lwo_link import layers, lwo3, new_scene, object_link, shot
+from lwo_link import frame_copies, layers, lwo3, new_scene, object_link, shot
 from lwo_link.lwo3 import LinkError
 from lwo_link.scene_package import prepare_scene
 
@@ -254,6 +255,63 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(LinkError, "Include the parent"):
             package(self.host, self.scene, scene_items=[8])
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_single_frame_scenes_have_the_right_objects_and_no_reader(self):
+        report = new_scene.run(self.host, "sceneCheck", str(self.scene), "4")
+        self.assertIn("3 numbered LWS and LWO3 pairs", report)
+        self.assertEqual(list(self.root.iterdir()), [])
+        new_scene.run(self.host, "sceneWrite", str(self.scene), "4")
+        self.assertEqual(len(list(self.root.iterdir())), 6)
+        for f in range(3, 6):
+            name = self.root / f"New scene-{f:04d}.lws"
+            model = name.with_suffix(".lwo")
+            data = name.read_bytes()
+            self.assertIn(f"FirstFrame {f}\nLastFrame {f}\n".encode(), data)
+            self.assertIn(b"ParentItem 10000001", data)
+            self.assertNotIn(b"MD_Plug", data)
+            self.assertEqual(shot.targets(data, model, self.root), ["10000001:1", "10000002:2"])
+            points = [c.data for c in lwo3.read(model.read_bytes()[12:]) if c.id == b"PNTS"]
+            self.assertEqual(len(points), 2)
+            for layer in points:
+                self.assertAlmostEqual(struct.unpack_from(">fff", layer)[2], .1 * (f-3))
+        self.assertEqual(self.host.mark, 0)
+
+    def test_frame_collision_or_excessive_output_writes_nothing(self):
+        target = self.root / "New scene-0005.lws"
+        new_scene.run(self.host, "sceneCheck", str(self.scene), "4")
+        target.write_bytes(b"existing")
+        with self.assertRaisesRegex(LinkError, "exists"):
+            new_scene.run(self.host, "sceneWrite", str(self.scene), "4")
+        with patch.object(frame_copies, "MAX_BYTES", 1), self.assertRaisesRegex(LinkError, "256 MiB"):
+            new_scene.run(self.host, "sceneCheck", str(self.scene), "4")
+        self.assertEqual(list(self.root.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), b"existing")
+        self.assertEqual(self.host.time, 4.25)
+
+    def test_frame_bounds_and_invalid_coordinates(self):
+        points = struct.pack(">6f", -1, 3, 8, 5, -6, 2)
+        cache = struct.pack(">IIf", 1, 2, 0.) + points
+        chunks = lwo3.read(layers.chunk(b"LAYR", bytes(18)) + layers.chunk(b"PNTS", bytes(24))
+                           + layers.chunk(b"BBOX", bytes(24)) + layers.chunk(b"TAGS", b"Body\0"))
+        result = frame_copies.model_at(chunks, {1: cache}, 0)
+        self.assertEqual(lwo3.read(result[12:])[-1].raw, chunks[-1].raw)
+        self.assertEqual(struct.unpack(">6f", lwo3.read(result[12:])[2].data), (-1, -6, 2, 5, 3, 8))
+        with self.assertRaisesRegex(LinkError, "invalid point"):
+            frame_copies.model_at(chunks, {1: cache[:-4] + struct.pack(">f", float("nan"))}, 0)
+
+    def test_last_frame_publish_failure_cleans_up_entire_set(self):
+        original = os.link
+
+        def interrupted(source, destination):
+            if destination.endswith("-0005.lws"):
+                raise OSError("disk full")
+            original(source, destination)
+
+        new_scene.run(self.host, "sceneCheck", str(self.scene), "4")
+        with patch("os.link", interrupted), self.assertRaisesRegex(LinkError, "disk full"):
+            new_scene.run(self.host, "sceneWrite", str(self.scene), "4")
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.host.mark, 0)
 
     def test_existing_destination_refuses_before_any_output(self):
         companion = self.scene.with_suffix(".lwo")
