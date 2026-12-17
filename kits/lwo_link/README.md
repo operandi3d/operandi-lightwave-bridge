@@ -1,6 +1,10 @@
 # LWO Link
 
-This kit adds ten palettes to **Kits > LWO Link**. Use a matching Operandi build with the `operandi.lwoLink` command and its material, scene, rig and sync actions. Install the folder containing this `kit.toml` and enable **LWO Link**. The palettes use the host's API 2 file pickers and command buttons. Transfers run only when you click a button.
+This kit adds ten palettes to **Kits > LWO Link**. It needs an Operandi build with kit Python's `file_meshes`, `file_materials`, `material_get`/`material_set`, `history` and `export_file(items=...)`. Operandi's general `operandi.lwFile` command does the material, scene and rig exports. The link buttons (create, import, reconnect, checkpoint, check, send, receive, owners and detach) run this kit's own Python, `lwo_link.link`. Install the folder containing this `kit.toml` and enable **LWO Link**. The palettes use the host's API 2 file pickers and command buttons. Transfers run only when you click a button.
+
+**Still moving into the kit:** sending shot channels from **Review Shot Changes…** back to Layout. Checking a shot, setting owners and receiving from Layout work. Geometry, UVs, weights, morphs and materials transfer now, and **Sync Checkpoint…** and **Import Sampled Rig…** work. A pairing lasts until Stop Sync or until Operandi quits; after a restart, start a fresh observation in Layout.
+
+Materials: receiving updates the settings of the matching Shader Tree layers and keeps their place; a material whose layers no longer line up is refused. Sending copies each surface's node network and smoothing angle into the new revision. A send is refused when Operandi could only approximate the network, when the edit has no LWO3 form (renaming a layer, for example), or when the surface would need a picture the Layout file doesn't have.
 
 - **Create Link…** writes selected meshes into a new LWO3 file. Choose a new filename. Load it into a shot and save that shot if you want to link the scene too.
 - **Import or Reconnect…** opens an existing object and an optional matching shot. **Import and Link** adds layers. **Reconnect Selected Link** associates a selected link with a matching copy or attaches the shot. To start from Layout 2025, see [Operandi Checkpoint](layout/README.md).
@@ -15,7 +19,7 @@ Use a complete UV layout without overlap. With **UDIM** at 0 the layout must fit
 
 Both material actions leave the link and the scene untouched. The source action never runs plug-ins and never copies pictures. The bake reads only supported Shader Tree inputs. A fallback preview bakes its current values. Neither action replaces files.
 
-**Bake Current Material** runs on a snapshot and shows a progress window. **Cancel** or **Esc** stops it before publication. Typed and scripted `operandi.lwoLink action:bake` calls wait for the result unless you specify `background:true`.
+**Bake Current Material** runs on a snapshot and shows a progress window. **Cancel** or **Esc** stops it before publication. Typed and scripted `operandi.lwFile action:bake` calls wait for the result unless you specify `background:true`.
 
 For further checkpoints from the current object and shot, choose both new files and press **Use New Checkpoint**. The link checks the pair and retains the channel differences for review. Use **Receive Changes** to apply them.
 
@@ -27,7 +31,7 @@ Open the original Layout 2025 shot through **File > Open**. Select the original 
 
 This action keeps the original object references and leaves material, rig and plug-in data in the shot. It does not send mesh edits or change your links. Original item IDs survive native save and reopen. A duplicate, a remapped import, a changed source or a pending unkeyed animation edit can prevent the copy. Apply or discard pending edits first. Move a supported tangent curve as a whole to keep its handles. Linear or stepped spans can also be retimed individually. The command refuses unsupported curve changes and existing output files. If no selected transforms changed it writes nothing.
 
-For a supported LWSC 8 skeleton, select original joints to transfer forward kinematic motion and setup positions or directions. Select the original mesh to transfer its object morph strength or amount keys, or to edit a supported single-map Morph Mixer channel. Use **Save Selected Rig Edits** in the same panel or run `operandi.lwoLink action:rigCopy shot:{original.lws} file:{edited.lws}`. The copy keeps ordinary object transforms and the referenced objects intact. Keep original mesh data, weight bindings and deformer order unchanged. IK-driven joints stay under Layout control. Check interpolation, the setup pose and evaluated points in the new shot before adopting it.
+For a supported LWSC 8 skeleton, select original joints to transfer forward kinematic motion and setup positions or directions. Select the original mesh to transfer its object morph strength or amount keys, or to edit a supported single-map Morph Mixer channel. Use **Save Selected Rig Edits** in the same panel or run `operandi.lwFile action:rigCopy shot:{original.lws} file:{edited.lws}`. The copy keeps ordinary object transforms and the referenced objects intact. Keep original mesh data, weight bindings and deformer order unchanged. IK-driven joints stay under Layout control. Check interpolation, the setup pose and evaluated points in the new shot before adopting it.
 
 ## Review Shot Changes…
 
@@ -47,13 +51,13 @@ To set ownership, check the shot, then enter the group names in **Channels to As
 
 Keep hierarchy, controllers, plug-in data, object files, frame rate and track assignments intact. Use **Save Scene Copy…** for supported new tracks, then reopen the result. For a keyed position keep its pivot fixed. Driven joint controls stay in Layout. Rig transfers require the original mesh, maps and deformers. Some source changes, including unsupported tangents or unrelated opaque records, require opening a fresh shot. This review is separate from the five object channels and from **Sync Checkpoint…**.
 
-Typed commands use the same checks. Run `operandi.lwoLink action:shotCheck shot:{C:/Shots/Take.lws}` before `operandi.lwoLink action:shotApply shot:{C:/Shots/Take.lws} send:transforms receive:animation`. Use `shotResolve` for a reviewed conflict. Ownership actions are `shotOwnOperandi`, `shotOwnLayout` and `shotShare`, with the same `shot` and a `channels` list.
+Typed commands use the same checks. Run `lwo_link.link action:shotCheck shot:{C:/Shots/Take.lws}` before `lwo_link.link action:shotApply shot:{C:/Shots/Take.lws} send:transforms receive:animation`. Use `shotResolve` for a reviewed conflict. Ownership actions are `shotOwnOperandi`, `shotOwnLayout` and `shotShare`, with the same `shot` and a `channels` list.
 
 ## Import Sampled Rig…
 
 An opened LWSC 8 shot can reconstruct a straight two-link heading IK chain with a full-time position goal or a root bone targeting a null with heading and pitch. The solver is approximate. Keep the goal on the positive X side in the heading plane and ahead of the chain in file space. Move or key the original goal or target, then select it and use **Save Selected Transforms** to create a new shot copy. Joint edits on these chains remain blocked. You can bake the native solve with `operandi.rig.bake` on a selected joint.
 
-For unsupported motion, use [Operandi Sample Rig](layout/README.md#sample-a-skeleton) to capture the solved joints for one mesh. In **Import Sampled Rig…**, choose the new shot in **Shot Copy**, its adjacent JSON in **Skeleton Samples**, and click **Import Sampled Rig**. The command `operandi.lwoLink action:sampledRig shot:{C:/Shots/Rig.lws} file:{C:/Shots/Rig.json}` does the same. This adds the shot as a new assembly in one undo step, keeping your selection. Paths in this example stand for the generated pair. A nearby JSON file has no effect on ordinary scene opening.
+For unsupported motion, use [Operandi Sample Rig](layout/README.md#sample-a-skeleton) to capture the solved joints for one mesh. In **Import Sampled Rig…**, choose the new shot in **Shot Copy**, its adjacent JSON in **Skeleton Samples**, and click **Import Sampled Rig**. The command `lwo_link.link action:sampledRig shot:{C:/Shots/Rig.lws} file:{C:/Shots/Rig.json}` does the same. This adds the shot as a new assembly in one undo step, keeping your selection. Paths in this example stand for the generated pair. A nearby JSON file has no effect on ordinary scene opening.
 
 The import checks the shot and referenced object digests, frame range, rate, bone identities, hierarchy and rest data before creating keys. Changes during staging cancel the import. Each recorded bone receives local position, heading, pitch, bank and scale at each whole frame. Between frames, keys interpolate linearly through the nearest equivalent angles. Rotations over half a turn per frame, subframes, unsupported deformers and animated mesh space can differ. Preserve the original shot and its object files. A sampled assembly cannot overwrite the original controls.
 

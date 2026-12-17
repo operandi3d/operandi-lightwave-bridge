@@ -2,7 +2,7 @@
 
 Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds ten panels in Operandi. Three companion scripts in Layout create checkpoints, report changes and sample joint motion.
 
-**Development preview.** The kit requires an Operandi build with the matching `operandi.lwoLink` commands. Installing the kit alone cannot add format support to an older build. The Rust readers, writers, scene evaluation, MDD playback and host commands belong in Operandi.
+**Development preview.** The kit needs an Operandi build with LightWave file support and kit Python's `file_meshes` and chosen-item export. The file readers and writers, scene evaluation, MDD playback and `operandi.lwFile` live in Operandi; the link itself is this kit's Python.
 
 ## Get started
 
