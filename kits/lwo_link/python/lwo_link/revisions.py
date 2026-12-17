@@ -87,8 +87,29 @@ def followers(host, adopted, batch, *, paired=False):
     return following
 
 
-def publish(host, batch, records):
+def require_atomic_tags(host, records):
+    """Check that the host can commit multiple tags without changing selection."""
+    if sum(len(record.ids) for record in records) <= 1:
+        return False
+    if (getattr(host, "PUT_ITEMS_TAG_ONLY_PRESERVES_SELECTION", False) is not True
+            or not callable(getattr(host, "put_items", None))):
+        raise LinkError("This Operandi build cannot update several linked meshes together "
+                        "in an open Layout shot. Use a saved revision")
+    return True
+
+
+def publish(host, batch, records, *, atomic=False):
+    records = tuple(records)
+    put_tags = atomic and require_atomic_tags(host, records)
+
     def commit():
+        if put_tags:
+            entries = []
+            for record in records:
+                tags = {link.TAG: record.to_json()}
+                entries.extend({"item": item, "tags": tags} for item in record.ids)
+            host.put_items(entries, label="Update Layout links")
+            return
         with host.undo_group("Update Layout links"):
             for record in records:
                 link.save(host, record)

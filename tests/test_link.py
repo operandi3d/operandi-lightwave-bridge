@@ -114,6 +114,14 @@ class Host(object):
         else:
             self.tags[item].pop(kind, None)
 
+    def put_items(self, entries, label):
+        ids = [entry["item"] for entry in entries]
+        if any(item not in self.tags for item in ids):
+            raise LinkError("Missing item")
+        for entry in entries:
+            self.tags[entry["item"]].update(entry["tags"])
+        return ids
+
     def mesh_get(self, item, data=False):
         m = self.meshes[item]
         out = {"item": item, "points": m["points"], "polygons": m["polygons"]}

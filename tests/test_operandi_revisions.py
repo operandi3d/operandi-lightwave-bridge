@@ -153,9 +153,86 @@ mesh = op.file_meshes(record.object)["meshes"][0]
 assert mesh["points"][1][0] == 1.5 and mesh["materials"] == ["Silver", "Gold"]
 """
 
+ATOMIC_TAGS = r"""
+from lwo_link import files, open_model, revisions, shot
+
+original_shot = root / "Scene.lws"
+original_shot.write_bytes(b"LWSC\n8\nLoadObjectLayer 1 10000000 Prop.lwo\n"
+                          b"LoadObjectLayer 1 10000001 Other.lwo\n")
+ids = []
+for name in ("Prop", "Other"):
+    item = op.create_item("mesh", name=name)
+    ids.append(item)
+    op.select_items([item])
+    op.mesh_set([(0,0,0), (1,0,0), (0,1,0)], [[0,1,2]], item=item)
+    link.run(op, "create", file=str(root / (name + ".lwo")))
+    link.run(op, "reconnect", shot_path=str(original_shot))
+
+first, second = ids
+op.select_items([first])
+op.mesh_set([(0,0,0), (2,0,0), (0,1,0)], item=first)
+op.set_tag(first, "independent", "artist edit")
+op.undo()
+before = tags()
+history = op.history()
+assert len(history["redo"]) == 1
+
+plan = open_model.prepare(op, [first])
+assert [entry.ids for entry in plan.following] == [[second]]
+new_model = root / "Updated.lwo"
+new_shot = root / "Updated.lws"
+changed_scene = shot.stage(plan.scene, plan.record.object, str(new_model), str(root))
+updated = plan.next_link(new_model, new_shot)
+follower = plan.following[0]
+batch = files.Batch()
+link.attach(follower, str(new_shot), batch, changed_scene)
+batch.add(str(new_model), plan.data)
+batch.add(str(new_shot), changed_scene)
+
+if not getattr(op, "PUT_ITEMS_TAG_ONLY_PRESERVES_SELECTION", False):
+    try:
+        revisions.publish(op, batch, [updated, follower], atomic=True)
+    except link.LinkError as error:
+        assert "Use a saved revision" in str(error)
+    else:
+        raise AssertionError("Legacy client should refuse atomic publication")
+    assert not new_model.exists() and not new_shot.exists()
+    assert tags() == before and op.history() == history
+    # This generated fixture has no component selection. It can also test
+    # native transaction/redo behavior on builds predating the new marker.
+    op.PUT_ITEMS_TAG_ONLY_PRESERVES_SELECTION = True
+
+missing = link.Link.from_json(follower.to_json())
+missing.ids = [123456789]
+try:
+    revisions.publish(op, batch, [updated, missing], atomic=True)
+except op.CommandError as error:
+    assert "no item" in str(error).lower(), str(error)
+else:
+    raise AssertionError("Invalid second item should refuse the batch")
+assert not new_model.exists() and not new_shot.exists()
+assert tags() == before and op.history() == history
+op.redo()
+assert op.tag(first, "independent") == "artist edit"
+assert tags() == before
+
+revisions.publish(op, batch, [updated, follower], atomic=True)
+after = tags()
+assert after == [updated.to_json(), follower.to_json()]
+assert new_model.is_file() and new_shot.is_file()
+op.undo()
+assert tags() == before
+op.redo()
+assert tags() == after
+assert op.tag(first, "independent") == "artist edit"
+"""
+
 
 @unittest.skipUnless(HOST, "Set OPERANDI_MCP to check actual exports, undo and native reopen")
 class EditorTests(unittest.TestCase):
     def test_two_real_meshes_and_a_native_save(self):
         run_recipe(self, TAGS + UPDATE, "scene_save", "scene_load",
                    TAGS + REOPEN, TAGS + PAIRED, ASSIGN)
+
+    def test_atomic_link_publication_preserves_independent_redo_on_failure(self):
+        run_recipe(self, TAGS + ATOMIC_TAGS)

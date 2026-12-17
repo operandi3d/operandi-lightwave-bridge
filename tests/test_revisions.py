@@ -65,6 +65,45 @@ class ShotFixture(unittest.TestCase):
 
 
 class RevisionTests(ShotFixture):
+    def test_atomic_tags_require_verified_host_capability_before_publication(self):
+        records = [self.record(self.body), self.record(self.hat)]
+        for flag, put_items in ((False, self.host.put_items), (True, None)):
+            with self.subTest(flag=flag):
+                self.host.PUT_ITEMS_TAG_ONLY_PRESERVES_SELECTION = flag
+                batch = files.Batch()
+                batch.add(str(self.folder / "New.lws"), SHOT)
+                before = self.snapshot()
+                with patch.object(self.host, "put_items", put_items):
+                    with self.assertRaisesRegex(LinkError, "Use a saved revision"):
+                        revisions.require_atomic_tags(self.host, records)
+                    with self.assertRaisesRegex(LinkError, "Use a saved revision"):
+                        revisions.publish(self.host, batch, records, atomic=True)
+                self.assertEqual(before, self.snapshot())
+
+    def test_atomic_publication_uses_one_batch_for_all_link_tags(self):
+        records = [self.record(self.body), self.record(self.hat)]
+        for record in records:
+            record.advance(["geometry"])
+        self.host.PUT_ITEMS_TAG_ONLY_PRESERVES_SELECTION = True
+        self.assertTrue(revisions.require_atomic_tags(self.host, records))
+        with patch.object(self.host, "set_tag", side_effect=AssertionError("partial tag write")):
+            with patch.object(self.host, "put_items", wraps=self.host.put_items) as put:
+                revisions.publish(self.host, files.Batch(), records, atomic=True)
+        put.assert_called_once_with(
+            [{"item": item, "tags": {link.TAG: record.to_json()}}
+             for item, record in zip((self.body, self.hat), records)],
+            label="Update Layout links")
+        self.assertEqual(self.record(self.body).to_json(), records[0].to_json())
+        self.assertEqual(self.record(self.hat).to_json(), records[1].to_json())
+
+    def test_single_tag_on_legacy_host_does_not_use_batch_tag_api(self):
+        record = self.record(self.body)
+        record.advance(["geometry"])
+        self.assertFalse(revisions.require_atomic_tags(self.host, [record]))
+        with patch.object(self.host, "put_items", side_effect=AssertionError("batch tag write")):
+            revisions.publish(self.host, files.Batch(), [record], atomic=True)
+        self.assertEqual(self.record(self.body).to_json(), record.to_json())
+
     @unittest.skipIf(sys.version_info < (3, 11), "Panel manifest needs tomllib")
     def test_panel_commands_review_cancel_and_send(self):
         import tomllib

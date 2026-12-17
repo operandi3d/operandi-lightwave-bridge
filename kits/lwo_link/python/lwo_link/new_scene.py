@@ -1,4 +1,6 @@
 """Review a new Layout scene before delivering it, independent of existing shots."""
+import sys
+
 from . import scene_package
 from .lwo3 import LinkError
 
@@ -102,6 +104,9 @@ def run(host, action, shot, mode):
                 f"First shot  {plan.scene}\nLast shot  {plan.frames[-1][0]}")
     note = ("Save your Operandi document to keep the link. Select just the linked meshes for updates."
             if plan.record else "Existing links kept.")
+    if (sys.platform == "darwin" and mode == "Linked base model"
+            and plan.record and len(plan.record.ids) == 1):
+        note += "\nTo update the open prop, run Operandi Connect in Layout, then use Send to Layout here."
     if plan.caches:
         note += " See " + str(plan.scene.with_suffix(".json")) + " for MD Reader settings."
     return f"Open this new shot in Layout  {plan.scene}\n{note}"

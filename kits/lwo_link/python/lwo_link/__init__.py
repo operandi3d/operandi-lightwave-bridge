@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import new_scene, review, sampled, sync
+from . import new_scene, open_layout, review, sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -24,20 +24,29 @@ def start(kit):
 
 def stop():
     new_scene.cancel()
+    open_layout.cancel()
 
 
 def link(action="", file="", shot="", channels="geometry", replace="false", send="",
-         receive="", mode="0"):
+         receive="", mode="0", window=""):
     """lwo_link.link action:<action> [file:] [shot:] [channels:] [replace:]
-    [send:] [receive:] [mode:]"""
+    [send:] [receive:] [mode:] [window:]"""
     import operandi  # inside Operandi only; the other modules test without it
     panel = "%s.%s" % (KIT, PANELS.get(action, "transfer"))
+    if action in open_layout.ACTIONS and window not in ("", None):
+        panel = KIT + ".live"
     if action in LATER:
         message = "This part of LWO Link isn't in this kit version yet"
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
-        if action in new_scene.ACTIONS:
+        if action in open_layout.ACTIONS:
+            # UIC-116. A previous success must not look like this send's receipt.
+            if action in ("openSend", "openRevert", "openConfirm"):
+                operandi.panel_set(panel, "status", "Checking the open Layout shot. "
+                                   "Wait for confirmation before saving or making more edits.")
+            message = open_layout.run(operandi, action, window)
+        elif action in new_scene.ACTIONS:
             message = new_scene.run(operandi, action, shot or "", mode)
         elif action == "sampledRig":
             message = sampled.run(operandi, shot or "", file or "")
