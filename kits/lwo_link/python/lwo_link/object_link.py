@@ -198,6 +198,7 @@ def export(host, link):
     for id in link.ids:
         if kinds.get(id) != "mesh":
             raise LinkError("Linked mesh %s is missing or not a mesh" % id)
+    layers.verify_sources(host, link.ids)
     folder = tempfile.mkdtemp(prefix="lwo-link-")
     try:
         path = os.path.join(folder, "link.lwo")

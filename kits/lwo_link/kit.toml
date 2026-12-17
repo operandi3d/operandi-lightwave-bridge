@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.1.0"
+version = "0.2.0"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
@@ -18,7 +18,12 @@ path = "python"
 name = "link"
 label = "LWO Link"
 description = "Create, check and transfer an LWO3 object link."
-args = ["action", "file", "shot", "channels", "replace", "send", "receive"]
+args = ["action", "file", "shot", "channels", "replace", "send", "receive", "mode"]
+
+# UIC-03, UIC-105, UIC-116. A check always precedes publication.
+[[menu]]
+path = "LWO Link/New Layout Scene…"
+command = "layout.window hash:kit.lwo_link.newScene"
 
 [[menu]]
 path = "LWO Link/Create Link…"
@@ -59,6 +64,40 @@ command = "layout.window hash:kit.lwo_link.owners"
 [[menu]]
 path = "LWO Link/Review Shot Changes…"
 command = "layout.window hash:kit.lwo_link.shot"
+
+[[panel]]
+id = "newScene"
+label = "New Layout Scene"
+status = "Select models and choose a new shot. Parent items are included."
+
+[[panel.field]]
+key = "shot"
+label = "New Shot"
+kind = "file"
+extensions = ["lws"]
+save = true
+
+[[panel.field]]
+key = "mode"
+label = "Send As"
+kind = "choice"
+choices = ["Linked base model", "Frozen shape", "Editable skeleton", "Baked motion"]
+default = 0
+
+[[panel.button]]
+section = "Review"
+label = "Check New Scene"
+command = "lwo_link.link action:sceneCheck"
+
+[[panel.button]]
+section = "Review"
+label = "Write New Scene"
+command = "lwo_link.link action:sceneWrite"
+
+[[panel.button]]
+section = "Review"
+label = "Cancel Scene Check"
+command = "lwo_link.link action:sceneCancel"
 
 [[panel]]
 id = "create"

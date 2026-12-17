@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import review, sampled, sync
+from . import new_scene, review, sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -12,6 +12,7 @@ PANELS = {"create": "create", "import": "connect", "reconnect": "connect",
           "apply": "sync", "resolve": "sync", "rollback": "sync", "shotCheck": "shot",
           "shotApply": "shot", "shotResolve": "shot", "shotOwnOperandi": "shot",
           "shotOwnLayout": "shot", "shotShare": "shot"}
+PANELS.update({action: "newScene" for action in new_scene.ACTIONS})
 # Panels whose work hasn't moved into the kit yet.
 LATER = ()
 SYNC = ("pair", "check", "stop", "apply", "resolve", "rollback")
@@ -22,13 +23,13 @@ def start(kit):
 
 
 def stop():
-    pass
+    new_scene.cancel()
 
 
 def link(action="", file="", shot="", channels="geometry", replace="false", send="",
-         receive=""):
+         receive="", mode="0"):
     """lwo_link.link action:<action> [file:] [shot:] [channels:] [replace:]
-    [send:] [receive:]"""
+    [send:] [receive:] [mode:]"""
     import operandi  # inside Operandi only; the other modules test without it
     panel = "%s.%s" % (KIT, PANELS.get(action, "transfer"))
     if action in LATER:
@@ -36,7 +37,9 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
-        if action == "sampledRig":
+        if action in new_scene.ACTIONS:
+            message = new_scene.run(operandi, action, shot or "", mode)
+        elif action == "sampledRig":
             message = sampled.run(operandi, shot or "", file or "")
         elif action.startswith("shot"):
             message = review.run(operandi, action, shot or "", send or "", receive or "",
@@ -46,7 +49,7 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
         else:
             message = run(operandi, action, file or "", shot or "", channels or "",
                           str(replace).lower() in ("true", "1", "yes"))
-    except (LinkError, operandi.CommandError) as e:
+    except (LinkError, operandi.CommandError, OSError) as e:
         operandi.panel_set(panel, "status", str(e))
         raise
     operandi.panel_set(panel, "status", message)
