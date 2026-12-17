@@ -242,6 +242,10 @@ def apply(host, send, receive, resolve):
         raise LinkError(REFRESH)
     picked = decisions(review["changes"], send, receive, resolve)
     p.review = None
+    return files.all_or_nothing(host, lambda: _apply(host, p, review, picked))
+
+
+def _apply(host, p, review, picked):
     before = L.selected_link(host)
     mark = host.history()["mark"]
     link = L.Link.from_json(review["adopted"])

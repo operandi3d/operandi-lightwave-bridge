@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import sync
+from . import sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -11,7 +11,7 @@ PANELS = {"create": "create", "import": "connect", "reconnect": "connect",
           "sampledRig": "sampled", "pair": "sync", "check": "sync", "stop": "sync",
           "apply": "sync", "resolve": "sync", "rollback": "sync", "shotCheck": "shot"}
 # Panels whose work hasn't moved into the kit yet.
-LATER = ("sampledRig", "shotCheck")
+LATER = ("shotCheck",)
 SYNC = ("pair", "check", "stop", "apply", "resolve", "rollback")
 
 
@@ -34,7 +34,9 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
-        if action in SYNC:
+        if action == "sampledRig":
+            message = sampled.run(operandi, shot or "", file or "")
+        elif action in SYNC:
             message = sync.run(operandi, action, file or "", send or "", receive or "")
         else:
             message = run(operandi, action, file or "", shot or "", channels or "",

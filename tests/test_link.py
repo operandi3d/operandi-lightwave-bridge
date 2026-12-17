@@ -8,6 +8,7 @@ end to end on real files.
 Run from the repository root: python3 -B -m unittest discover -s tests
 """
 import json
+import math
 import os
 import shutil
 import struct
@@ -128,6 +129,9 @@ class Host(object):
         with open(path, "wb") as f:
             f.write(write_lwo3([self.meshes[i] for i in items]))
         return []
+
+    def history(self):
+        return {"mark": 0, "undo": [], "redo": []}
 
     def material_get(self, tag):
         raise LinkError("No Material Group for the material %r" % tag)
@@ -333,6 +337,73 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(layers.pivots(placed), [pivot])
         self.assertEqual(read_lwo3(placed)[0]["points"], [tuple(map(float, p)) for p in QUAD["points"]])
         self.assertEqual(layers.polygon_count(placed), 1)
+
+
+class SampledRigTests(unittest.TestCase):
+    J = [0x40000000, 0x40010000]
+
+    def fixture(self, dir):
+        from lwo_link import lwo3
+        with open(os.path.join(dir, "Box.lwo"), "wb") as f:
+            f.write(b"FORM box")
+        text = ("LWSC\n8\nFirstFrame 0\nLastFrame 1\nFramesPerSecond 24\n"
+                "LoadObjectLayer 1 10000000 Box.lwo\n")
+        for i, parent in enumerate([0x10000000, self.J[0]]):
+            text += ("AddBone %08X\nBoneRestLength 0.5\nParentItem %08X\n"
+                     "HController 3\n" % (self.J[i], parent))
+        text += "EndBones\n"
+        data = text.encode()
+
+        def joint(id, parent):
+            return {"id": id, "parent": parent, "rest": [0, 0, 0, 0, 0, 0, 0.5],
+                    "keys": [[0, 0, 0, 3.1, 0, 0, 1, 1, 1], [0, 0, 0, -3.1, 0, 0, 1, 1, 1]]}
+        cap = {"version": 1, "scene_sha256": lwo3.digest(data), "owner": 0x10000000,
+               "first": 0, "last": 1, "fps": 24.0,
+               "objects": [{"id": 0x10000000, "sha256": lwo3.digest(b"FORM box")}],
+               "joints": [joint(self.J[0], 0x10000000), joint(self.J[1], self.J[0])]}
+        return data, cap
+
+    def test_a_matching_recording_passes(self):
+        from lwo_link import sampled
+        with tempfile.TemporaryDirectory() as dir:
+            data, cap = self.fixture(dir)
+            shot = sampled.Shot(data, dir)
+            sampled.validate(sampled.parse_capture(json.dumps(cap).encode(), data), shot)
+            # IK on the bones is what the recording replaces; the mesh is free.
+            self.assertEqual(shot.driven, set(self.J))
+
+    def test_every_mismatch_is_refused(self):
+        from lwo_link import sampled
+        from lwo_link.lwo3 import LinkError
+        with tempfile.TemporaryDirectory() as dir:
+            data, cap = self.fixture(dir)
+            shot = sampled.Shot(data, dir)
+            for change in (
+                lambda c: c["joints"].pop(),                      # a bone missing
+                lambda c: c["joints"][1].update(parent=0x10000000),  # wrong parent
+                lambda c: c["joints"][0]["rest"].__setitem__(6, 0.6),  # wrong length
+                lambda c: c.update(fps=25.0),                     # wrong timing
+                lambda c: c["objects"][0].update(sha256="0" * 64),  # other object
+                lambda c: c["joints"][0]["keys"][0].__setitem__(6, 0),  # zero scale
+            ):
+                bad = json.loads(json.dumps(cap))
+                change(bad)
+                with self.assertRaises(LinkError):
+                    sampled.validate(sampled.parse_capture(json.dumps(bad).encode(), data), shot)
+            with self.assertRaises(LinkError):
+                sampled.parse_capture(json.dumps(cap).encode(), data + b"\n")
+
+    def test_angles_take_the_nearest_turn_and_flip_with_handedness(self):
+        from lwo_link import sampled
+        axes = sampled.channels([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        self.assertEqual(axes[2], ("pos.Z", -1))
+        self.assertEqual(axes[3], ("rot.Y", -1))
+        self.assertEqual(axes[6], ("scl.X", 1.0))
+        joint = {"keys": [[0, 0, 0, 3.1, 0, 0, 1, 1, 1], [0, 0, 0, -3.1, 0, 0, 1, 1, 1]]}
+        time = {"rate": [24, 1], "ticks_per_second": 2400}
+        keys = sampled.curve(joint, 3, -1, 0, time)["keys"]
+        self.assertEqual([k["time"] for k in keys], [0, 100])
+        self.assertAlmostEqual(keys[1]["value"], 3.1 - 2 * math.pi)
 
 
 if __name__ == "__main__":

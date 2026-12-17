@@ -529,8 +529,7 @@ def run(host, action, file="", shot_path="", channels="geometry", replace=False)
         return owners(host, action, channel_list(channels) if action != "owners" else [])
     batch = files.Batch()
     if action in ("create", "import"):
-        message = start(host, action, file, shot_path, batch)
-    else:
-        message = update(host, action, file, shot_path, channel_list(channels),
-                         replace, batch)
-    return message
+        return files.all_or_nothing(
+            host, lambda: start(host, action, file, shot_path, batch))
+    return files.all_or_nothing(host, lambda: update(
+        host, action, file, shot_path, channel_list(channels), replace, batch))

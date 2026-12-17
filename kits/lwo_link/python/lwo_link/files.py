@@ -100,3 +100,16 @@ class Batch(object):
                     os.remove(tmp)
                 except OSError:
                     pass
+
+
+def all_or_nothing(host, work):
+    """Runs work(); if it raises, takes back every undo step it recorded
+    first, so a refusal halfway leaves the scene as it was."""
+    mark = host.history()["mark"]
+    try:
+        return work()
+    except Exception:
+        made = [s for s in host.history()["undo"] if s["mark"] > mark]
+        if made:
+            host.undo(len(made))
+        raise
