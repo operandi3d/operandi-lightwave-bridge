@@ -6,6 +6,7 @@ can be submitted. Both endpoints derive names from the same random ticket.
 """
 from __future__ import absolute_import
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -113,7 +114,7 @@ def _file_id(name):
 
 
 def invite(key, shot, model, target, active, session):
-    return dict(version=VERSION, key=token(key), session=token(session),
+    return dict(version=VERSION, live_check=1, key=token(key), session=token(session),
                 shot=identity(shot), model=identity(model),
                 target=target, active=identity(active), active_name=os.path.basename(active),
                 model_sha=digest(read(model)),
@@ -147,3 +148,19 @@ def check_deadline(request):
     stamp = request.get("sent")
     if not isinstance(stamp, (int, float)) or not -1 <= time.time() - stamp <= EXPIRY:
         raise ValueError("Request expired. Check that Layout is idle and try again")
+
+
+@contextmanager
+def hold_claim(ticket):
+    """Serialize a claimed swap and explicit recovery, including process exit."""
+    name = path(ticket, "claimed")
+    if os.path.islink(name) or not os.path.isfile(name):
+        raise ValueError("Cannot verify Layout's claim")
+    with open(name, "r+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield

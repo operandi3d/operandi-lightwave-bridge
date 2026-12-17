@@ -1,5 +1,6 @@
 """Request a single model update. No implicit send on Undo, save or restart."""
 import importlib.util
+import json
 import os
 import re
 from pathlib import Path
@@ -20,6 +21,7 @@ POLL = 0.05
 WAIT = 4.0
 _connected = {}
 _previous = {}
+_reviewed = {}
 _windows = []
 LIVE = "lwo_link.live"
 CHOOSE = "Choose a Layout window"
@@ -29,6 +31,7 @@ CHECK = "Review the destination with Check Connection first"
 def cancel():
     _connected.clear()
     _previous.clear()
+    _reviewed.clear()
     _windows.clear()
 
 
@@ -72,7 +75,7 @@ def _options(record):
         raise LinkError("No active match. If Layout is busy, let it finish and try again. " + PAIR)
     options = {}
     for card in matches:
-        if "session" not in card:
+        if "session" not in card or card.get("live_check") != 1:
             raise LinkError("Register the matching OperandiOpen.py, restart Layout and reconnect")
         session = wire.token(card["session"])
         _destination(record, card)
@@ -82,13 +85,13 @@ def _options(record):
     return options
 
 
-def _verified(record, card):
+def _verified(record, card, live_scene=None):
     active = _destination(record, card)
     offered = record.shot if card["shot"] == wire.identity(record.shot) else active
     if (wire.identity(offered) != card["shot"]
             or card != wire.invite(card["key"], offered, record.object, _item(record),
                                    active, card["session"])
-            or wire.digest(wire.read(record.shot)) != card["shot_sha"]):
+            or wire.digest(wire.read(record.shot)) not in (card["shot_sha"], live_scene)):
         raise LinkError("The connected files changed. " + PAIR)
     return card
 
@@ -141,7 +144,7 @@ def _pair(host, record, window):
     _verified(record, card)
     if picker:
         _display(host, options, card)
-    _connected[record.token] = (record.to_json(), card, set(options))
+    _connected[record.token] = (record.to_json(), card, set(options), None)
     return ("Connected to Layout item %s.\n%s\n%s\n"
             "Move points, edit UVs or bevel the prop, then click Update Layout."
             % (_item(record), _destination(record, card), record.object))
@@ -155,34 +158,40 @@ def _checked(record, window):
     options = _options(record)
     if not connection:
         raise LinkError(CHECK)
-    _, card, approved = connection
+    _, card, approved, live_scene = connection
     if not set(options).issubset(approved):
         raise LinkError("Layout windows changed. " + CHECK)
     if window not in ("", None) and _choice(window) != card:
         raise LinkError(CHECK)
     if options.get(card["session"]) != card:
         raise LinkError("The Layout connection changed. " + CHECK)
-    return _verified(record, card)
+    return _verified(record, card, live_scene)
 
 
-def _follow(record, request):
-    # A receipt proves a past transfer, never a new session. Even when
-    # the same paths and item IDs were reopened, require another check.
+def _successor(record, request):
+    # Historical receipts alone cannot authorize either a link change or
+    # another send. A restarted window needs an explicit, separate review.
     previous = request["invite"]
-    try:
-        options = _options(record)
-        if set(options) != {previous.get("session")}:
-            return False
-        card = _verified(record, options[previous["session"]])
-        if card["active"] != previous["active"]:
-            return False
-    except (LinkError, OSError, ValueError, KeyError):
-        return False
-    _connected[record.token] = (record.to_json(), card, set(options))
+    reviewed = _reviewed.get(request["ticket"])
+    options = _options(record)
+    if len(options) == 1:
+        card = next(iter(options.values()))
+        if reviewed and reviewed[0] == card:
+            return _verified(record, card, reviewed[1])
+        if (not reviewed and card["session"] == previous["session"]
+                and card["active"] == previous["active"]):
+            return _verified(record, card)
+    raise LinkError("Update unconfirmed. The Layout window changed. Check Connection "
+                    "on the verified prop, then click Check Last Update")
+
+
+def _follow(record, request, card):
+    reviewed = _reviewed.pop(request["ticket"], None)
+    live_scene = reviewed[1] if reviewed else None
+    _connected[record.token] = (record.to_json(), card, {card["session"]}, live_scene)
     for index, old in enumerate(_windows):
-        if old == previous:
+        if old == request["invite"]:
             _windows[index] = card
-    return True
 
 
 def _check_ready(host, record):
@@ -196,10 +205,55 @@ def _check_ready(host, record):
         raise LinkError("Finish the active tool before updating Layout")
 
 
-def _wait(path):
+def _wait_for_file(path):
     deadline = time.monotonic() + WAIT
     while not os.path.lexists(path) and time.monotonic() < deadline:
         time.sleep(POLL)
+
+
+def _wait(ticket):
+    _wait_for_file(wire.path(ticket, "reply"))
+
+
+def _probe(record, card):
+    # One disposable nonce, independent of the swap ticket. Only Layout
+    # can attest to the current item and its unsaved mesh at this moment.
+    ticket = wire.new_id()
+    question = wire.path(card["key"], "probe")
+    answer = wire.path(ticket, "checked")
+    challenge = dict(version=wire.VERSION, ticket=ticket, invite=card, sent=time.time())
+    wire.message(question, challenge)
+    try:
+        _wait_for_file(answer)
+        if not os.path.lexists(answer):
+            raise LinkError("Layout did not verify the live prop. Let Layout finish and check again")
+        result = wire.load(answer)
+        if result.get("ticket") != ticket or result.get("key") != card["key"]:
+            raise LinkError("Layout returned a different verification. Check the connection")
+        _remove_owned(answer, result)
+        if result.get("status") != "current":
+            raise LinkError("Layout could not verify the live prop. " + str(result.get("reason", "")))
+        if _options(record).get(card["session"]) != card:
+            raise LinkError("The Layout window changed during verification. " + CHECK)
+        # A reconnection may advertise an older saved shot. Only the
+        # exact live scene verified beside this model can bridge that gap.
+        live_scene = result.get("live_scene")
+        _verified(record, card, live_scene)
+        return live_scene
+    finally:
+        _remove_owned(question, challenge)
+
+
+def _input_digest(plan):
+    inputs = sorted((wire.identity(path), digest) for path, digest in plan.inputs.items())
+    return wire.digest(json.dumps(inputs, separators=(",", ":")).encode("ascii"))
+
+
+def _check_followers(following):
+    for other in following:
+        if os.path.lexists(wire.path(other.token, "pending")):
+            raise LinkError("Another linked model has an unconfirmed Layout update. "
+                            "Select it and click Check Last Update first")
 
 
 def _unconfirmed(record, ticket):
@@ -255,6 +309,7 @@ def _check_publication(host, request, pending):
     if wire.load(pending) != request:
         raise LinkError("A different update is pending. Click Check Last Update")
     chosen, following, _ = revisions._collect(host, "", "")
+    _check_followers(following)
     # A previous preview pinned only the selected link. It can finish
     # safely when there are no other tags to advance.
     if "links" in request:
@@ -268,12 +323,21 @@ def _check_publication(host, request, pending):
     _check_ready(host, chosen[0])
 
 
-def _finish(host, plan, request, pending, result):
+def _finish(host, plan, request, pending, result, *, delayed=False, review=False, window=""):
     record = plan.record
     ticket = request["ticket"]
     shot = wire.sibling(record.shot, ticket, "lws")
     model = wire.sibling(record.object, ticket, "lwo")
-    active_name = request["invite"]["active_name"]
+    # Older requests contain only the original object and shot hashes.
+    inputs = request.get("inputs")
+    if inputs is None:
+        old = request["invite"]
+        unchanged = (plan.inputs == {record.shot: old["shot_sha"], record.object: old["model_sha"]})
+    else:
+        unchanged = inputs == _input_digest(plan)
+    if not unchanged:
+        raise LinkError("Source changed during transfer. Check the original files and recovery "
+                        "pair before confirming this update")
     batch = files.Batch()
     raw = batch.read(model)
     scene = batch.read(shot)
@@ -286,6 +350,23 @@ def _finish(host, plan, request, pending, result):
     for source, expected in plan.inputs.items():
         batch.watch(source, expected)
     _check_publication(host, request, pending)
+    if review:
+        options = _options(new)
+        if len(options) != 1:
+            raise LinkError("Keep only the intended updated Layout window connected for recovery")
+        card = next(iter(options.values()))
+        live_scene = _probe(new, card)
+        _reviewed[ticket] = (card, live_scene)
+        if window not in ("", None):
+            _display(host, options, card)
+        return ("Check Layout window %s, item %s. If correct, click Check Last Update.\n%s\n%s"
+                % (card["session"][:8].upper(), _item(new), _destination(new, card), model))
+    card = _successor(new, request)
+    if delayed:
+        _probe(new, card)
+        if _successor(new, request) != card:
+            raise _unconfirmed(record, ticket)
+        _check_publication(host, request, pending)
     # Exactly one host edit. Never roll back an unrelated step recorded
     # by the artist while we were waiting for Layout.
     revisions.publish(host, batch, records, atomic=True)
@@ -294,26 +375,26 @@ def _finish(host, plan, request, pending, result):
         _previous.pop(record.token, None)
     else:
         _previous[record.token] = record
-    _connected.pop(record.token, None)
-    note = "" if _follow(new, request) else "\nCheck Connection before the next edit."
+    _follow(new, request, card)
     if request.get("revert"):
         return ("Reverted the prop in Layout. Operandi edits are still here. "
-                "Update Layout sends them again.\nVerified shot copy  " + shot + note)
+                "Update Layout sends them again.\nVerified shot copy  " + shot)
     return ("Updated the open Layout prop %s in %s. Save both documents when ready.\n"
-            % (_item(record), active_name) +
-            "Verified shot copy  " + shot + note)
+            % (_item(record), card["active_name"]) +
+            "Verified shot copy  " + shot)
 
 
 def _request(host, plan, pending, window, revert=False):
     record = plan.record
     card = _checked(record, window)
+    _check_followers(plan.following)
     if len(plan.data) > wire.MAX_MODEL:
         raise LinkError("Model exceeds 128 MiB. Use a saved revision")
     ticket = wire.new_id()
     staged = wire.path(ticket, "model")
     request = dict(version=wire.VERSION, ticket=ticket, invite=card, sent=time.time(), revert=revert,
                    sha=wire.digest(plan.data), link=wire.digest(record.to_json().encode()),
-                   links=_link_set(record, plan.following))
+                   links=_link_set(record, plan.following), inputs=_input_digest(plan))
     wire.message(pending, request)
     try:
         if revert:
@@ -323,8 +404,41 @@ def _request(host, plan, pending, window, revert=False):
     except Exception:
         _remove_owned(pending, request)
         raise
-    _wait(wire.path(ticket, "reply"))
+    _wait(ticket)
     return _finish(host, plan, request, pending, _receipt(record, request, pending, False))
+
+
+def _clear_abandoned(record, request, pending):
+    # Never release an ambiguous claim on elapsed time alone. An explicit
+    # cancel is safe only with a new connection to the exact original and
+    # proof that the previous worker cannot still be inside the swap.
+    old = request["invite"]
+    ticket = request["ticket"]
+    if (old.get("live_check") != 1 or time.time() - request["sent"] <= wire.EXPIRY
+            or wire.digest(record.to_json().encode()) != request["link"]):
+        raise _unconfirmed(record, ticket)
+    with wire.hold_claim(ticket):
+        options = _options(record)
+        if len(options) != 1:
+            raise LinkError("Reconnect only the original Layout window before cancelling")
+        card = _verified(record, next(iter(options.values())))
+        fields = ("active", "model", "model_sha", "model_id", "shot", "shot_sha", "shot_id", "target")
+        if card["session"] == old["session"] or any(card[k] != old[k] for k in fields):
+            raise LinkError("Reconnect the unchanged original prop in Layout before cancelling")
+        new_model = wire.sibling(record.object, ticket, "lwo")
+        new_shot = wire.sibling(record.shot, ticket, "lws")
+        for path in (new_shot, record.shot, _saved_name(record)):
+            if any(wire.matches(path, new_model, _item(record))):
+                raise LinkError("An updated Layout prop is still connected. Check Last Update first")
+        _probe(record, card)
+        # Preserve all evidence and any generated pairs, even if the open
+        # window was restored manually after an interrupted replacement.
+        _remove_owned(wire.path(old["key"], "request"), request)
+        _remove_owned(pending, request)
+    _connected.pop(record.token, None)
+    _reviewed.pop(ticket, None)
+    return ("Original Layout prop verified. Cleared the pending request. "
+            "Keep the recovery copies and check the connection before updating.")
 
 
 def _cancel_pending(record, request, pending):
@@ -334,8 +448,15 @@ def _cancel_pending(record, request, pending):
         wire.message(flag, dict(version=1, ticket=ticket))
     # The companion claims the ticket before checking the flag. Once the
     # flag exists any future claim must refuse, even if Layout is paused.
-    if os.path.lexists(wire.path(ticket, "claimed")) or os.path.lexists(wire.path(ticket, "reply")):
+    if os.path.lexists(wire.path(ticket, "claimed")):
+        if time.time() - request["sent"] > wire.EXPIRY:
+            try:
+                return _clear_abandoned(record, request, pending)
+            except OSError:
+                raise LinkError("Layout may still be applying this update. Click Check Last Update")
         return "The update may have started. Click Check Last Update before resending."
+    if any(os.path.lexists(wire.path(ticket, ext)) for ext in ("reply", "verified")):
+        raise _unconfirmed(record, ticket)
     _cleanup(pending, request)
     _connected.pop(record.token, None)
     return "Cancelled before Layout started. Use Check Connection to try again."
@@ -365,7 +486,7 @@ def _run(host, action, window):
             ticket = wire.token(request["ticket"])
             if action == "openCancel":
                 return _cancel_pending(record, request, pending)
-            if action != "openConfirm":
+            if action not in ("openConfirm", "openPair"):
                 raise _unconfirmed(record, ticket)
             if wire.digest(record.to_json().encode()) != request["link"]:
                 raise _unconfirmed(record, ticket)
@@ -377,7 +498,8 @@ def _run(host, action, window):
                 plan = _prepare(host, record, False)
             if wire.digest(plan.data) != request["sha"]:
                 raise LinkError("The model changed before confirmation. Restore the submitted model first")
-            return _finish(host, plan, request, pending, result)
+            return _finish(host, plan, request, pending, result, delayed=True,
+                           review=action == "openPair", window=window)
         if action == "openPair":
             return _pair(host, record, window)
         if action == "openCancel":
@@ -392,7 +514,7 @@ def _run(host, action, window):
         except open_model.Unchanged:
             if action != "openSend":
                 raise
-            _checked(record, window)
+            _probe(record, _checked(record, window))
             return "Up to date with the last verified model. No update sent."
         revisions.require_atomic_tags(host, (record, *plan.following))
         _check_ready(host, record)

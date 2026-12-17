@@ -138,13 +138,46 @@ class Update(object):
                               self.key, self.model, self.saved)
         mesh.verify(self.live, wire.read(self.saved))
 
-    def swap(self, expected, model, data, suffix):
+    def verify_current(self):
+        """Check the accepted live mesh without replacing it or comparing shading."""
+        before, live = None, None
+        try:
+            self.check(self.model)
+            if len(self.previous) != 1:
+                raise ValueError("Leave one item selected in Layout before checking the update")
+            before = copy(self.lw, self.source_copy, scene=True)
+            self.hidden = scenes.check_scene(before, self.folder, self.key, self.model)
+            if self.hidden is None:
+                raise ValueError("Cannot verify Layout's last object selection")
+            self.check(self.model)
+            self.switched = True
+            select(self.lw, self.key)
+            self.check(self.model)
+            live = copy(self.lw, self.saved)
+            self.check(self.model)
+            if selected(self.lw) != [self.key]:
+                raise ValueError("Layout changed the target selection during verification")
+            mesh.verify_mesh(self.original, live)
+        finally:
+            try:
+                self.restore_selection(self.model)
+            finally:
+                discard(self.saved, live)
+                discard(self.source_copy, before)
+        self.check(self.model)
+        if wire.read(self.model) != self.original:
+            raise ValueError("The accepted model changed during verification")
+        return wire.digest(before)
+
+    def swap(self, expected, model, data, suffix, authorize=None):
         self.check(expected)
         self.switched = True
         select(self.lw, self.key)
         self.check(expected)
         # Never ReplaceObjectLayer. On the Phase 0 rig it removed the item
         # and all bones while reporting success. Only whole, plain props here.
+        if authorize is not None:
+            authorize()
         self.changing = True
         command(self.lw, "ReplaceWithObject", model)
         self.check(model)
@@ -164,7 +197,9 @@ class Update(object):
             return
         # The command may have failed without actually switching objects.
         # A new shot may also reuse our item ID. Never force a second swap.
-        if (self.valid is None or self.valid()) and same(current(self.lw, self.key), self.model):
+        if self.valid is not None and not self.valid():
+            raise ValueError("The Layout session changed during the update")
+        if same(current(self.lw, self.key), self.model):
             self.check(self.model)
             if selected(self.lw) != [self.key]:
                 raise ValueError("Cannot verify the original target after the failed command")
@@ -193,12 +228,14 @@ class Update(object):
             self.published = True
             if wire.read(self.new) != data or wire.read(self.model) != self.original:
                 raise ValueError("A model changed during transfer")
-            self.check(self.model)
-            authorize()
-            self.check(self.model)
-            if wire.read(self.new) != data or wire.read(self.model) != self.original:
-                raise ValueError("The linked files changed while confirming the update")
-            self.swap(self.model, self.new, data, "-verified")
+
+            def confirm():
+                authorize()
+                self.check(self.model)
+                if wire.read(self.new) != data or wire.read(self.model) != self.original:
+                    raise ValueError("The linked files changed while confirming the update")
+
+            self.swap(self.model, self.new, data, "-verified", confirm)
             raw = copy(self.lw, self.after, scene=True)
             scenes.compare_scenes(self.before, raw, self.folder, self.key, self.model, self.new)
             self.check(self.new)

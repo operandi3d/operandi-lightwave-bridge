@@ -35,6 +35,8 @@ class FakeLayout:
         self.corrupt_mesh = False
         self.corrupt_scene = False
         self.corrupt_restore = False
+        self.damage_scene_on_replace = False
+        self.on_select = lambda item: None
         self.target_dependency = b""
         self.undo_history = ["Camera.Position X=4.5"]
 
@@ -88,6 +90,7 @@ class FakeLayout:
         self.calls.append((action, argument))
         if action == "SelectItem":
             item = int(argument, 16)
+            self.on_select(item)
             self.chosen = [item]
             if item in (_PROP, _PARENT):
                 self.last_object = item
@@ -115,6 +118,8 @@ class FakeLayout:
                 raise AssertionError("replacement requested for the wrong item")
             self.paths[_PROP] = argument
             self.mesh = Path(argument).read_bytes()
+            if self.damage_scene_on_replace:
+                self.camera_x = b"1.5"
             if self.fail_once == action:
                 self.fail_once = None
                 return 0
@@ -220,6 +225,64 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(self.lw.mesh, self.before_live)
         self.assert_shot_preserved(str(self.model))
 
+    def test_cancel_during_final_selection_stops_before_replacement(self):
+        selected_prop = 0
+
+        def on_select(item):
+            nonlocal selected_prop
+            selected_prop += item == _PROP
+
+        def authorize():
+            if selected_prop == 2:
+                raise ValueError("Update cancelled during selection")
+
+        self.lw.on_select = on_select
+        update = self.update()
+        with self.assertRaisesRegex(ValueError, "cancelled during selection"):
+            update.apply(self.staged, authorize)
+        self.assertEqual(self.replacements(), [])
+        self.assertEqual(self.lw.mesh, self.before_live)
+        self.assert_shot_preserved(str(self.model))
+
+    def test_verify_current_keeps_new_camera_and_shader_edits(self):
+        self.lw.camera_x = b"6.75"
+        self.lw.mesh = _prop(native=True, color=b"Green", image=b"New.png", smooth=0.7)
+        camera_and_mesh = (self.lw.scene_copy(), self.lw.mesh)
+        update = self.update()
+        update.verify_current()
+        self.assertEqual((self.lw.scene_copy(), self.lw.mesh), camera_and_mesh)
+        self.assertEqual(self.lw.chosen, [_CAMERA])
+        self.assertEqual(self.lw.last_object, _PARENT)
+        self.assertEqual(self.lw.curTime, 17 / 24.0)
+        self.assertEqual(self.lw.undo_history, ["Camera.Position X=4.5"])
+        self.assertFalse(Path(update.source_copy).exists())
+        self.assertFalse(Path(update.saved).exists())
+        self.assertEqual(self.replacements(), [])
+        self.assertNotIn(("RefreshNow", ""), self.lw.calls)
+
+    def test_verify_current_refuses_a_live_uv_edit_and_restores_selection(self):
+        self.lw.mesh = _prop(native=True, corner=(0, 0, 0.5, 0.25))
+        update = self.update()
+        with self.assertRaisesRegex(ValueError, "per-corner seams"):
+            update.verify_current()
+        self.assertEqual(self.replacements(), [])
+        self.assertFalse(Path(update.source_copy).exists())
+        self.assertFalse(Path(update.saved).exists())
+        self.assert_shot_preserved(str(self.model))
+
+    def test_verify_current_refuses_if_the_selection_cannot_be_restored(self):
+        def on_select(item):
+            if item == _CAMERA:
+                raise ValueError("Cannot restore camera selection")
+
+        self.lw.on_select = on_select
+        update = self.update()
+        with self.assertRaisesRegex(ValueError, "Cannot restore camera selection"):
+            update.verify_current()
+        self.assertEqual(self.replacements(), [])
+        self.assertFalse(Path(update.source_copy).exists())
+        self.assertFalse(Path(update.saved).exists())
+
     def assert_recovery(self, failure):
         update = self.update()
         with self.assertRaisesRegex(operandi_apply.RestoreError, "Previous shape restored.*" + failure):
@@ -241,6 +304,27 @@ class ApplyTests(unittest.TestCase):
     def test_recovers_when_scene_readback_changes_a_camera_key(self):
         self.lw.corrupt_scene = True
         self.assert_recovery("changed other shot data")
+
+    def test_reports_the_backup_when_failed_swap_changes_a_real_camera_key(self):
+        self.lw.damage_scene_on_replace = True
+        self.lw.fail_once = "ReplaceWithObject"
+        update = self.update()
+        with self.assertRaisesRegex(operandi_apply.RestoreError,
+                                    "Could not verify recovery.*changed other shot data") as result:
+            update.apply(self.staged, self.authorize)
+        self.assertIn(update.backup, str(result.exception))
+        self.assertIn(b"Key 4.5 0", Path(update.backup).read_bytes())
+        self.assertIn(b"Key 1.5 0", self.lw.scene_copy())
+        self.assertEqual(self.replacements(), [update.new, update.saved])
+
+    def test_recovery_stops_before_replacing_an_item_if_the_session_changed(self):
+        update = self.update()
+        update.valid = lambda: not self.lw._is_updated()
+        with self.assertRaisesRegex(operandi_apply.RestoreError, "session changed") as result:
+            update.apply(self.staged, self.authorize)
+        self.assertIn(update.backup, str(result.exception))
+        self.assertTrue(Path(update.backup).exists())
+        self.assertEqual(self.replacements(), [update.new])
 
     def test_reports_unverified_recovery_if_restored_readback_also_differs(self):
         self.lw.corrupt_mesh = True

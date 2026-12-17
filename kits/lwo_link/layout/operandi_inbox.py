@@ -50,6 +50,8 @@ class Listener(object):
         self.shot, self.model = shot, model
         self.ad = wire.path(key, "listen")
         self.request = wire.path(key, "request")
+        self.probe = wire.path(key, "probe")
+        self.last_probe = None
         wire.message(self.ad, self.card)
         self.active = True
 
@@ -96,15 +98,44 @@ class Listener(object):
                 or os.path.lexists(wire.path(request["ticket"], "cancel"))):
             raise ValueError("Connection or linked files changed. Check the shot and reconnect")
 
+    def verify(self):
+        # Never stage, replace or re-arm for a proof of the current mesh.
+        # The client owns the probe file and removes it after waiting.
+        try:
+            request = wire.load(self.probe)
+        except (IOError, OSError, ValueError):
+            if not os.path.lexists(self.probe):
+                return  # The client finished waiting before this tick.
+            raise
+        ticket = wire.token(request["ticket"])
+        if ticket == self.last_probe:
+            return
+        self.last_probe = ticket
+        report = dict(version=wire.VERSION, key=self.card["key"], ticket=ticket)
+        try:
+            self.check(request)
+            change = apply.Update(self.lw, self.active_shot, self.model, self.target,
+                                  wire.new_id(), self.valid)
+            shot_sha = change.verify_current()
+            self.check(request)
+            report.update(status="current", live_scene=shot_sha)
+        except Exception as error:
+            report.update(status="refused", reason=str(error))
+        wire.message(wire.path(ticket, "checked"), report)
+
     def receive(self):
         request = wire.load(self.request)
         ticket = wire.token(request["ticket"])
-        reply = wire.path(ticket, "reply")
         # Claim once. A late reply or a retry cannot perform the same edit twice.
         wire.message(wire.path(ticket, "claimed"), dict(version=1, ticket=ticket))
+        with wire.hold_claim(ticket):
+            self.apply_request(request, ticket)
+
+    def apply_request(self, request, ticket):
+        reply = wire.path(ticket, "reply")
         remove(self.ad)
         self.active = False
-        report = dict(version=1, ticket=ticket, key=self.card["key"])
+        report = dict(version=wire.VERSION, ticket=ticket, key=self.card["key"])
         try:
             self.check(request)
             staged = wire.read(wire.path(ticket, "model"))
@@ -122,9 +153,19 @@ class Listener(object):
         report.update(status="updated", model_sha=model_sha, shot_sha=shot_sha)
         # Keep an independent receipt if notification is interrupted. Expose
         # the next one-use invitation before waking the Operandi client.
-        wire.message(wire.path(ticket, "verified"), report)
+        try:
+            wire.message(wire.path(ticket, "verified"), report)
+            verified = True
+        except (IOError, OSError):
+            verified = False
         self.offer(change.after, change.new)
-        wire.message(reply, report)
+        try:
+            wire.message(reply, report)
+        except (IOError, OSError):
+            if not verified:
+                raise
+            # Keep the live listener for Check Last Update if only the
+            # notification was lost. Never replay the replacement.
 
     def tick(self):
         if self.busy:
@@ -136,7 +177,9 @@ class Listener(object):
                 return False
             if os.path.lexists(self.request):
                 self.receive()
-            elif time.time() - self.touched >= 1:
+            elif os.path.lexists(self.probe):
+                self.verify()
+            if self.active and time.time() - self.touched >= 1:
                 if os.path.islink(self.ad):
                     raise ValueError("Connection record was redirected")
                 os.utime(self.ad, None)

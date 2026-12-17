@@ -234,11 +234,46 @@ class InboxTests(unittest.TestCase):
             return publish(path, record)
 
         with patch.object(wire, "message", side_effect=fail_reply):
-            self.assertFalse(self.listener.tick())
+            self.assertTrue(self.listener.tick())
         self.assertEqual(len(self.swaps()), 1)
         self.assertFalse(Path(wire.path(_TICKET, "reply")).exists())
         self.assertTrue(Path(wire.path(_TICKET, "claimed")).is_file())
         after = wire.sibling(str(self.shot), _TICKET, "lws")
         self.assertTrue(Path(after).is_file())
         self.assertTrue(Path(after[:-4] + "-before.lws").is_file())
-        self.assertFalse(self.listener.active)
+        self.assertTrue(self.listener.active)
+        self.assertEqual(wire.load(wire.path(_TICKET, "verified"))["status"], "updated")
+        self.assertEqual(self.probe()["status"], "current")
+        self.assertEqual(len(self.swaps()), 1)
+
+    def probe(self, card=None):
+        ticket = wire.new_id()
+        request = dict(version=1, ticket=ticket, sent=time.time(), invite=card or self.listener.card)
+        wire.message(self.listener.probe, request)
+        self.assertTrue(self.listener.tick())
+        count = len(self.lw.calls)
+        self.assertTrue(self.listener.tick())
+        self.assertEqual(len(self.lw.calls), count)
+        os.unlink(self.listener.probe)
+        report = wire.load(wire.path(ticket, "checked"))
+        self.assertEqual((report["ticket"], report["key"]), (ticket, self.listener.card["key"]))
+        return report
+
+    def test_nonce_checks_the_live_mesh_and_keeps_its_shader_and_camera_edits(self):
+        self.connect()
+        before = self.lw.scene_copy(), self.lw.mesh, self.lw.undo_history[:]
+        self.assertEqual(self.probe()["status"], "current")
+        self.assertEqual(before, (self.lw.scene_copy(), self.lw.mesh, self.lw.undo_history))
+        self.lw.mesh = self.staged
+        self.assertEqual(self.probe()["status"], "refused")
+        self.assertEqual(self.swaps(), [])
+        self.assertEqual(self.lw.chosen, [_CAMERA])
+
+    def test_probe_rejects_undo_to_previous_object_and_stale_session(self):
+        card = self.connect()
+        self.send(card)
+        self.assertTrue(self.listener.tick())
+        self.assertEqual(self.probe(card)["status"], "refused")
+        self.lw.paths[_PROP] = str(self.model)
+        self.assertEqual(self.probe()["status"], "refused")
+        self.assertEqual(len(self.swaps()), 1)

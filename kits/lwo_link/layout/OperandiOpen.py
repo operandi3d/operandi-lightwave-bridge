@@ -5,7 +5,7 @@ import sys
 import lwsdk
 
 __author__ = "Operandi"
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __date__ = "2026-12-17"
 __lwver__ = "2025"
 __plugindesc__ = "Receive an explicit model update on one selected prop"

@@ -67,6 +67,9 @@ class OpenLayoutTests(unittest.TestCase):
         open_layout.cancel()
         self.addCleanup(open_layout.cancel)
 
+        proof = patch.object(open_layout, "_wait_for_file", side_effect=self.attest)
+        self.proof = proof.start()
+        self.addCleanup(proof.stop)
         self.host = ClientHost()
         self.item = self.host.add(copy.deepcopy(PLAIN))
         self.host.selected = [self.item]
@@ -138,6 +141,15 @@ class OpenLayoutTests(unittest.TestCase):
         else:
             reply["reason"] = "Layout refused the prop"
         wire.message(wire.path(ticket, "reply"), reply)
+
+    def attest(self, path, status="current", scene=None):
+        questions = list(self.inbox.glob("*.probe"))
+        self.assertEqual(len(questions), 1)
+        question = self.wire.load(questions[0])
+        self.assertEqual(path, self.wire.path(question["ticket"], "checked"))
+        self.wire.message(path, dict(version=1, key=question["invite"]["key"],
+                                     ticket=question["ticket"], status=status, live_scene=scene,
+                                     reason="Layout prop diverged"))
 
     def paired(self):
         self.invite()
@@ -236,11 +248,38 @@ class OpenLayoutTests(unittest.TestCase):
             with self.assertRaisesRegex(object_link.LinkError, "unconfirmed"):
                 self.live("openSend")
         self.respond(session=self.wire.new_id())
-        self.assertIn("Check Connection before", self.live("openConfirm"))
-        self.move_point(4.)
-        with self.assertRaisesRegex(object_link.LinkError, "Check Connection"):
-            self.live("openSend")
+        previous = self.host.history(), self.record().to_json()
+        with self.assertRaisesRegex(object_link.LinkError, "window changed"):
+            self.live("openConfirm")
+        self.assertTrue(os.path.lexists(self.pending()))
+        self.assertIn("Check Layout window", self.live("openPair"))
+        self.assertEqual(previous, (self.host.history(), self.record().to_json()))
+        self.assertIn("Updated the open", self.live("openConfirm"))
+        self.assertEqual(self.proof.call_count, 2)
         self.assertFalse(os.path.lexists(self.pending()))
+
+    def test_reconnect_with_an_older_saved_shot_requires_matching_live_snapshot(self):
+        self.paired()
+        with patch.object(open_layout, "_wait"):
+            self.refuse("openSend", object_link.LinkError, "unconfirmed")
+        ticket = self.wire.load(self.pending())["ticket"]
+        self.respond(active_card=False)
+        new_model = self.wire.sibling(str(self.model), ticket, "lwo")
+        new_shot = self.wire.sibling(str(self.shot), ticket, "lws")
+        self.invite(record=object_link.Link(object=new_model, shot=str(self.shot)),
+                    session=self.wire.new_id())
+        self.refuse("openConfirm", object_link.LinkError, "window changed")
+        self.refuse("openPair", object_link.LinkError, "files changed")
+        digest = self.wire.digest(self.wire.read(new_shot))
+        self.proof.side_effect = lambda path: self.attest(path, scene=digest)
+        self.assertIn("Check Layout window", self.press("openPair"))
+        self.proof.side_effect = lambda path: self.attest(path, scene="wrong")
+        self.refuse("openConfirm", object_link.LinkError, "files changed")
+        self.proof.side_effect = lambda path: self.attest(path, scene=digest)
+        self.assertIn("Updated the open", self.press("openConfirm"))
+        self.assertEqual(self.record().shot, new_shot)
+        self.assertIn("Up to date", self.press("openSend"))
+        self.assertEqual(self.shot.read_bytes(), self.original_scene)
 
     def test_legacy_host_refuses_other_link_before_submission(self):
         from dataclasses import replace
@@ -382,6 +421,10 @@ class OpenLayoutTests(unittest.TestCase):
             self.refuse("openSend", object_link.LinkError, "changed during transfer")
         self.assertTrue(os.path.lexists(self.pending()))
         self.assertIn(b"CurrentFrame 5", self.shot.read_bytes())
+        self.refuse("openConfirm", object_link.LinkError, "Source changed during transfer")
+        self.assertTrue(os.path.lexists(self.pending()))
+        self.shot.write_bytes(self.original_scene)
+        self.assertIn("Updated", self.press("openConfirm"))
 
     def test_revert_and_send_again_only_change_layout_geometry_and_link(self):
         self.paired()
@@ -411,6 +454,77 @@ class OpenLayoutTests(unittest.TestCase):
         self.shot.write_bytes(self.original_scene)
         self.invite(record=current)
         self.refuse("openPair", object_link.LinkError, "files changed")
+
+    def test_live_divergence_prevents_confirmation_and_false_no_op(self):
+        self.paired()
+        with patch.object(open_layout, "_wait"):
+            self.refuse("openSend", object_link.LinkError, "unconfirmed")
+        self.respond()
+        self.proof.side_effect = lambda path: self.attest(path, "refused")
+        self.refuse("openConfirm", object_link.LinkError, "prop diverged")
+        self.assertTrue(os.path.lexists(self.pending()))
+        self.proof.side_effect = self.attest
+        self.assertIn("Updated the open", self.press("openConfirm"))
+        self.proof.side_effect = lambda path: self.attest(path, "refused")
+        self.refuse("openSend", object_link.LinkError, "prop diverged")
+        self.assertFalse(list(self.inbox.glob("*.request")))
+        self.assertFalse(list(self.inbox.glob("*.probe")))
+
+    def test_missing_or_wrong_live_proof_cannot_confirm(self):
+        self.paired()
+        with patch.object(open_layout, "_wait"):
+            self.refuse("openSend", object_link.LinkError, "unconfirmed")
+        self.respond()
+        self.proof.side_effect = lambda path: None
+        self.refuse("openConfirm", object_link.LinkError, "did not verify")
+        self.proof.side_effect = lambda path: self.wire.message(
+            path, dict(version=1, ticket=self.wire.new_id(), key=self.key, status="current"))
+        self.refuse("openConfirm", object_link.LinkError, "different verification")
+        self.assertTrue(os.path.lexists(self.pending()))
+        self.assertFalse(list(self.inbox.glob("*.probe")))
+
+    def test_missing_successor_keeps_request_pending_even_with_immediate_reply(self):
+        self.paired()
+        with patch.object(open_layout, "_wait", side_effect=lambda path: self.respond(active_card=False)):
+            self.refuse("openSend", object_link.LinkError, "No active match")
+        self.assertTrue(os.path.lexists(self.pending()))
+
+    def test_interrupted_claim_requires_fresh_original_and_exclusive_proof(self):
+        self.paired()
+        with patch.object(open_layout, "_wait"):
+            self.refuse("openSend", object_link.LinkError, "unconfirmed")
+        wire = self.wire
+        request = wire.load(self.pending())
+        ticket = request["ticket"]
+        wire.message(wire.path(ticket, "claimed"), dict(version=1, ticket=ticket))
+        self.assertIn("may have started", self.press("openCancel"))
+        os.remove(wire.path(self.key, "listen"))
+        before = self.host.history(), self.record().to_json()
+        with patch.object(wire, "EXPIRY", -1):
+            self.invite()
+            self.refuse("openCancel", object_link.LinkError, "unchanged original")
+            self.invite(session=wire.new_id())
+            with wire.hold_claim(ticket):
+                self.refuse("openCancel", object_link.LinkError, "may still be applying")
+            self.proof.side_effect = lambda path: self.attest(path, "refused")
+            self.refuse("openCancel", object_link.LinkError, "prop diverged")
+            self.proof.side_effect = self.attest
+            self.assertIn("Original Layout prop verified", self.press("openCancel"))
+        self.assertFalse(os.path.lexists(self.pending()))
+        self.assertTrue(os.path.lexists(wire.path(ticket, "claimed")))
+        self.assertEqual(before, (self.host.history(), self.record().to_json()))
+        self.refuse("openSend", object_link.LinkError, "Check Connection")
+
+    def test_open_send_cannot_advance_a_follower_with_a_pending_update(self):
+        from dataclasses import replace
+        self.paired()
+        other = object_link.Link(ids=[99])
+        self.wire.message(self.wire.path(other.token, "pending"), dict(version=1))
+        plan = open_layout.open_model.prepare(self.host, self.record().ids)
+        with patch.object(open_layout.open_model, "prepare", return_value=replace(plan, following=(other,))), \
+                patch.object(open_layout.revisions, "require_atomic_tags"):
+            self.refuse("openSend", object_link.LinkError, "Another linked model")
+        self.assertFalse(os.path.lexists(self.pending()))
 
     def test_pending_revert_survives_kit_restart(self):
         self.paired()
