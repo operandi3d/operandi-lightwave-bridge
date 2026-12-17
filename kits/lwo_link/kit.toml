@@ -11,6 +11,15 @@ licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
 description = "Link mesh layers to an LWO3 object and transfer selected changes."
 
+[python]
+path = "python"
+
+[[python.command]]
+name = "link"
+label = "LWO Link"
+description = "Create, check and transfer an LWO3 object link."
+args = ["action", "file", "shot", "channels", "replace"]
+
 [[menu]]
 path = "LWO Link/Create Link…"
 command = "layout.window hash:kit.lwo_link.create"
@@ -65,7 +74,7 @@ save = true
 
 [[panel.button]]
 label = "Create Link from Selection"
-command = "operandi.lwoLink action:create"
+command = "lwo_link.link action:create"
 
 [[panel]]
 id = "connect"
@@ -86,15 +95,15 @@ extensions = ["lws"]
 
 [[panel.button]]
 label = "Import and Link"
-command = "operandi.lwoLink action:import"
+command = "lwo_link.link action:import"
 
 [[panel.button]]
 label = "Reconnect Selected Link"
-command = "operandi.lwoLink action:reconnect"
+command = "lwo_link.link action:reconnect"
 
 [[panel.button]]
 label = "Use New Checkpoint"
-command = "operandi.lwoLink action:checkpoint"
+command = "lwo_link.link action:checkpoint"
 
 [[panel]]
 id = "transfer"
@@ -104,7 +113,7 @@ geometry, uv, weights, morphs, materials"""
 
 [[panel.button]]
 label = "Check Changes"
-command = "operandi.lwoLink action:status channels:geometry"
+command = "lwo_link.link action:status channels:geometry"
 
 [[panel.field]]
 section = "Transfer"
@@ -116,28 +125,28 @@ default = "geometry"
 [[panel.button]]
 section = "Transfer"
 label = "Send to New Revision"
-command = "operandi.lwoLink action:send replace:false"
+command = "lwo_link.link action:send replace:false"
 
 [[panel.button]]
 section = "Transfer"
 label = "Receive Changes"
-command = "operandi.lwoLink action:receive replace:false"
+command = "lwo_link.link action:receive replace:false"
 
 # An explicit action per transfer avoids leaving an override enabled.
 [[panel.button]]
 section = "Resolve Conflicts"
 label = "Send and Replace Remote Channels"
-command = "operandi.lwoLink action:send replace:true"
+command = "lwo_link.link action:send replace:true"
 
 [[panel.button]]
 section = "Resolve Conflicts"
 label = "Receive and Replace Local Channels"
-command = "operandi.lwoLink action:receive replace:true"
+command = "lwo_link.link action:receive replace:true"
 
 [[panel.button]]
 section = "Link"
 label = "Detach Selected Link"
-command = "operandi.lwoLink action:detach channels:geometry"
+command = "lwo_link.link action:detach channels:geometry"
 
 # UIC-03, UIC-105, UIC-116. Source reads the archive only. Bake reads
 # the current material on the selected mesh. Keep destinations separate.
@@ -286,7 +295,7 @@ extensions = ["json"]
 
 [[panel.button]]
 label = "Import Sampled Rig"
-command = "operandi.lwoLink action:sampledRig"
+command = "lwo_link.link action:sampledRig"
 
 [[panel]]
 id = "sync"
@@ -302,15 +311,15 @@ extensions = ["lwobs"]
 
 [[panel.button]]
 label = "Pair Selected Link"
-command = "operandi.lwoLink action:pair"
+command = "lwo_link.link action:pair"
 
 [[panel.button]]
 label = "Check for Updates"
-command = "operandi.lwoLink action:check"
+command = "lwo_link.link action:check"
 
 [[panel.button]]
 label = "Stop Sync"
-command = "operandi.lwoLink action:stop"
+command = "lwo_link.link action:stop"
 
 [[panel.field]]
 section = "Choose Channels"
@@ -327,17 +336,17 @@ kind = "text"
 [[panel.button]]
 section = "Choose Channels"
 label = "Apply Selected"
-command = "operandi.lwoLink action:apply"
+command = "lwo_link.link action:apply"
 
 [[panel.button]]
 section = "Choose Channels"
 label = "Resolve Conflicts and Apply"
-command = "operandi.lwoLink action:resolve"
+command = "lwo_link.link action:resolve"
 
 [[panel.button]]
 section = "Recovery"
 label = "Undo Paired Transfer"
-command = "operandi.lwoLink action:rollback"
+command = "lwo_link.link action:rollback"
 
 [[panel]]
 id = "owners"
@@ -347,7 +356,7 @@ geometry, uv, weights, morphs, materials"""
 
 [[panel.button]]
 label = "Show Channel Owners"
-command = "operandi.lwoLink action:owners"
+command = "lwo_link.link action:owners"
 
 [[panel.field]]
 key = "channels"
@@ -356,15 +365,15 @@ kind = "text"
 
 [[panel.button]]
 label = "Set Operandi as Owner"
-command = "operandi.lwoLink action:ownOperandi"
+command = "lwo_link.link action:ownOperandi"
 
 [[panel.button]]
 label = "Set Layout as Owner"
-command = "operandi.lwoLink action:ownLayout"
+command = "lwo_link.link action:ownLayout"
 
 [[panel.button]]
 label = "Allow Either App"
-command = "operandi.lwoLink action:shareOwnership"
+command = "lwo_link.link action:shareOwnership"
 
 # UIC-03, UIC-04, UIC-96, UIC-105, UIC-116, UIC-160. One original at
 # a time. Check before choosing the source of any shot channel.
@@ -382,7 +391,7 @@ extensions = ["lws"]
 
 [[panel.button]]
 label = "Check Shot Changes"
-command = "operandi.lwoLink action:shotCheck"
+command = "lwo_link.link action:shotCheck"
 
 [[panel.field]]
 section = "Choose Channels"
@@ -399,12 +408,12 @@ kind = "text"
 [[panel.button]]
 section = "Choose Channels"
 label = "Apply Selected"
-command = "operandi.lwoLink action:shotApply"
+command = "lwo_link.link action:shotApply"
 
 [[panel.button]]
 section = "Choose Channels"
 label = "Resolve Conflicts and Apply"
-command = "operandi.lwoLink action:shotResolve"
+command = "lwo_link.link action:shotResolve"
 
 [[panel.field]]
 section = "Shot Channel Owners"
@@ -415,14 +424,14 @@ kind = "text"
 [[panel.button]]
 section = "Shot Channel Owners"
 label = "Set Operandi as Owner"
-command = "operandi.lwoLink action:shotOwnOperandi"
+command = "lwo_link.link action:shotOwnOperandi"
 
 [[panel.button]]
 section = "Shot Channel Owners"
 label = "Set Layout as Owner"
-command = "operandi.lwoLink action:shotOwnLayout"
+command = "lwo_link.link action:shotOwnLayout"
 
 [[panel.button]]
 section = "Shot Channel Owners"
 label = "Allow Either App"
-command = "operandi.lwoLink action:shotShare"
+command = "lwo_link.link action:shotShare"

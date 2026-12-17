@@ -1,0 +1,264 @@
+"""The LWO Link actions against a stand-in for Operandi.
+
+The stand-in keeps meshes and tags in memory and writes and reads a
+plain one-surface LWO3 (points, quads, an optional weight map), enough to
+run create, import, status, send, receive, reconnect, owners and detach
+end to end on real files.
+
+Run from the repository root: python3 -B -m unittest discover -s tests
+"""
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "kits", "lwo_link", "python"))
+
+from lwo_link import layers, lwo3  # noqa: E402
+from lwo_link import object_link as link  # noqa: E402
+from lwo_link.lwo3 import LinkError  # noqa: E402
+
+
+def chunk(id, body):
+    out = id + struct.pack(">I", len(body)) + body
+    return out + (b"\0" if len(body) % 2 else b"")
+
+
+def string(text):
+    data = text + b"\0"
+    return data + (b"\0" if len(data) % 2 else b"")
+
+
+def write_lwo3(meshes, pivots=None):
+    """meshes: [{"points", "polygons", "weights"}]; pivots per layer."""
+    body = chunk(b"TAGS", string(b"Default"))
+    for n, mesh in enumerate(meshes):
+        pivot = pivots[n] if pivots else (0, 0, 0)
+        body += chunk(b"LAYR", struct.pack(">HH3f", n, 0, *pivot) + string(b"Layer"))
+        pts = [tuple(a + b for a, b in zip(p, pivot)) for p in mesh["points"]]
+        body += chunk(b"PNTS", b"".join(struct.pack(">3f", *p) for p in pts))
+        for name, values in sorted((mesh.get("weights") or {}).items()):
+            body += chunk(b"VMAP", b"WGHT" + struct.pack(">H", 1) + string(name.encode())
+                          + b"".join(struct.pack(">Hf", i, v) for i, v in sorted(values.items())))
+        faces = b"".join(struct.pack(">H", len(f)) + struct.pack(">%dH" % len(f), *f)
+                         for f in mesh["polygons"])
+        body += chunk(b"POLS", b"FACE" + faces)
+        body += chunk(b"PTAG", b"SURF" + b"".join(struct.pack(">HH", i, 0)
+                                                    for i in range(len(mesh["polygons"]))))
+    return lwo3.form(b"LWO3", body)
+
+
+def read_lwo3(data):
+    """The layers as meshes, points relative to each layer's pivot."""
+    out = []
+    pivot = None
+    for c in lwo3.read(data[12:]):
+        r = lwo3.Reader(c.data)
+        if c.id == b"LAYR":
+            r.word(), r.word()
+            pivot = struct.unpack(">3f", r.take(12))
+            out.append({"points": [], "polygons": [], "weights": {}, "materials": []})
+        elif c.id == b"PNTS":
+            for i in range(0, len(c.data), 12):
+                p = struct.unpack(">3f", c.data[i:i + 12])
+                out[-1]["points"].append(tuple(a - b for a, b in zip(p, pivot)))
+        elif c.id == b"VMAP" and c.data[:4] == b"WGHT":
+            r.take(6)
+            name = r.string().decode()
+            out[-1]["weights"][name] = {}
+            while not r.empty():
+                i = r.vx()
+                out[-1]["weights"][name][i] = struct.unpack(">f", r.take(4))[0]
+        elif c.id == b"POLS":
+            r.take(4)
+            while not r.empty():
+                n = r.word()
+                out[-1]["polygons"].append([r.vx() for _ in range(n)])
+                out[-1]["materials"].append("Default")
+    return out
+
+
+class Host(object):
+    """Just enough of the operandi module for the link."""
+
+    def __init__(self):
+        self.meshes = {}
+        self.tags = {}
+        self.selected = []
+        self.next = 1
+
+    def add(self, mesh):
+        id = self.next
+        self.next += 1
+        self.meshes[id] = {"points": list(mesh["points"]), "polygons": mesh["polygons"],
+                           "weights": dict(mesh.get("weights") or {}),
+                           "materials": ["Default"] * len(mesh["polygons"])}
+        self.tags[id] = {}
+        return id
+
+    def items(self):
+        return [{"id": id, "kind": "mesh", "selected": id in self.selected,
+                 "tags": dict(self.tags[id])} for id in sorted(self.meshes)]
+
+    def set_tag(self, item, kind, value):
+        if value:
+            self.tags[item][kind] = value
+        else:
+            self.tags[item].pop(kind, None)
+
+    def mesh_get(self, item, data=False):
+        m = self.meshes[item]
+        out = {"item": item, "points": m["points"], "polygons": m["polygons"]}
+        if data:
+            out.update(weights=m["weights"], uvs={}, morphs={}, materials=m["materials"])
+        return out
+
+    def mesh_set(self, points, polygons=None, item=None, weights=None, uvs=None, morphs=None):
+        m = self.meshes[item]
+        assert len(points) == len(m["points"])
+        m["points"] = [tuple(p) for p in points]
+        if weights is not None:
+            m["weights"] = weights
+
+    def export_file(self, path, format=None, items=None, local=False):
+        assert format == "lwo3" and local
+        with open(path, "wb") as f:
+            f.write(write_lwo3([self.meshes[i] for i in items]))
+
+    def file_meshes(self, path):
+        with open(path, "rb") as f:
+            return {"meshes": read_lwo3(f.read()), "notes": []}
+
+    def import_file(self, path):
+        return [self.add(m) for m in self.file_meshes(path)["meshes"]]
+
+
+QUAD = {"points": [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], "polygons": [[0, 1, 2, 3]],
+        "weights": {"Weight": {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}}}
+
+
+class LinkTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp())
+        self.host = Host()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def created(self):
+        id = self.host.add(QUAD)
+        self.host.selected = [id]
+        link.run(self.host, "create", self.path("Thing.lwo"))
+        return id
+
+    def record(self, id):
+        return json.loads(self.host.tags[id][link.TAG])
+
+    def test_create_writes_the_object_and_tags_the_mesh(self):
+        id = self.created()
+        self.assertTrue(os.path.isfile(self.path("Thing.lwo")))
+        self.assertEqual(self.record(id)["ids"], [id])
+        self.assertIn("up to date", link.run(self.host, "status", ""))
+
+    def test_create_refuses_an_existing_file(self):
+        open(self.path("Thing.lwo"), "wb").close()
+        id = self.host.add(QUAD)
+        self.host.selected = [id]
+        with self.assertRaises(LinkError):
+            link.run(self.host, "create", self.path("Thing.lwo"))
+        self.assertEqual(self.host.tags[id], {})
+
+    def test_send_writes_a_new_revision_and_keeps_the_original(self):
+        id = self.created()
+        before = open(self.path("Thing.lwo"), "rb").read()
+        self.host.meshes[id]["points"][1] = (2, 0, 0)
+        self.assertIn("geometry (Operandi)", link.run(self.host, "status", ""))
+        message = link.run(self.host, "send", "", channels="geometry")
+        self.assertTrue(message.startswith("Sent geometry."))
+        self.assertEqual(open(self.path("Thing.lwo"), "rb").read(), before)
+        new = self.record(id)["object"]
+        self.assertRegex(os.path.basename(new), r"^Thing-op-[0-9a-f]{32}\.lwo$")
+        self.assertEqual(read_lwo3(open(new, "rb").read())[0]["points"][1], (2, 0, 0))
+        self.assertIn("up to date", link.run(self.host, "status", ""))
+
+    def test_receive_takes_only_the_chosen_channel(self):
+        id = self.created()
+        moved = dict(QUAD, points=[(0, 0, 0), (3, 0, 0), (1, 1, 0), (0, 1, 0)],
+                     weights={"Weight": {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0}})
+        with open(self.path("Thing.lwo"), "wb") as f:
+            f.write(write_lwo3([moved]))
+        message = link.run(self.host, "receive", "", channels="weights")
+        self.assertTrue(message.startswith("Received weights."))
+        self.assertEqual(self.host.meshes[id]["weights"]["Weight"][2], 1.0)
+        self.assertEqual(self.host.meshes[id]["points"][1], (1, 0, 0))
+        self.assertIn("geometry (Layout)", link.run(self.host, "status", ""))
+
+    def test_both_sides_edited_is_refused_without_replace(self):
+        id = self.created()
+        with open(self.path("Thing.lwo"), "wb") as f:
+            f.write(write_lwo3([dict(QUAD, points=[(0, 0, 0), (3, 0, 0), (1, 1, 0), (0, 1, 0)])]))
+        self.host.meshes[id]["points"][2] = (5, 5, 0)
+        with self.assertRaises(LinkError):
+            link.run(self.host, "send", "", channels="geometry")
+        link.run(self.host, "send", "", channels="geometry", replace=True)
+
+    def test_materials_say_they_are_not_ready(self):
+        with self.assertRaisesRegex(LinkError, "materials yet"):
+            link._not_yet(["geometry", "materials"])
+
+    def test_import_keeps_the_layer_pivot(self):
+        pivot = (0.5, 2.0, -1.0)
+        with open(self.path("Thing.lwo"), "wb") as f:
+            f.write(write_lwo3([QUAD], pivots=[pivot]))
+        link.run(self.host, "import", self.path("Thing.lwo"))
+        id = max(self.host.meshes)
+        self.assertEqual(self.record(id)["pivots"], [struct.pack(">3f", *pivot).hex()])
+        self.host.selected = [id]
+        self.host.meshes[id]["points"][1] = (2, 0, 0)
+        link.run(self.host, "send", "", channels="geometry")
+        new = read_lwo3(open(self.record(id)["object"], "rb").read())[0]
+        self.assertEqual(new["points"][1], (2, 0, 0))
+
+    def test_reconnect_needs_a_matching_copy(self):
+        id = self.created()
+        shutil.copy(self.path("Thing.lwo"), self.path("Copy.lwo"))
+        self.assertIn("Reconnected", link.run(self.host, "reconnect", self.path("Copy.lwo")))
+        self.assertEqual(self.record(id)["object"], self.path("Copy.lwo"))
+        with open(self.path("Other.lwo"), "wb") as f:
+            f.write(write_lwo3([dict(QUAD, points=[(0, 0, 0), (3, 0, 0), (1, 1, 0), (0, 1, 0)])]))
+        with self.assertRaises(LinkError):
+            link.run(self.host, "reconnect", self.path("Other.lwo"))
+
+    def test_an_owned_channel_refuses_the_other_side(self):
+        id = self.created()
+        link.run(self.host, "ownLayout", channels="geometry")
+        self.assertIn("geometry — Layout", link.run(self.host, "owners"))
+        self.host.meshes[id]["points"][1] = (2, 0, 0)
+        with self.assertRaisesRegex(LinkError, "outside its owner"):
+            link.run(self.host, "send", "", channels="geometry")
+
+    def test_detach_removes_the_tag_and_keeps_files(self):
+        id = self.created()
+        self.assertEqual(link.run(self.host, "detach"), "Detached. Files kept")
+        self.assertNotIn(link.TAG, self.host.tags[id])
+        self.assertTrue(os.path.isfile(self.path("Thing.lwo")))
+
+
+class LayerTests(unittest.TestCase):
+    def test_place_moves_points_and_pivot(self):
+        data = write_lwo3([QUAD])
+        pivot = struct.pack(">3f", 1, 2, 3)
+        placed = layers.place(data, [pivot])
+        self.assertEqual(layers.pivots(placed), [pivot])
+        self.assertEqual(read_lwo3(placed)[0]["points"], [tuple(map(float, p)) for p in QUAD["points"]])
+        self.assertEqual(layers.polygon_count(placed), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
