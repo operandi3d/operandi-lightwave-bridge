@@ -17,7 +17,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "kits", "lwo_link", "python"))
 
-from lwo_link import layers, lwo3  # noqa: E402
+from lwo_link import layers, lwo3, materials  # noqa: E402
 from lwo_link import object_link as link  # noqa: E402
 from lwo_link.lwo3 import LinkError  # noqa: E402
 
@@ -127,6 +127,10 @@ class Host(object):
         assert format == "lwo3" and local
         with open(path, "wb") as f:
             f.write(write_lwo3([self.meshes[i] for i in items]))
+        return []
+
+    def material_get(self, tag):
+        raise LinkError("No Material Group for the material %r" % tag)
 
     def file_meshes(self, path):
         with open(path, "rb") as f:
@@ -208,10 +212,6 @@ class LinkTests(unittest.TestCase):
             link.run(self.host, "send", "", channels="geometry")
         link.run(self.host, "send", "", channels="geometry", replace=True)
 
-    def test_materials_say_they_are_not_ready(self):
-        with self.assertRaisesRegex(LinkError, "materials yet"):
-            link._not_yet(["geometry", "materials"])
-
     def test_import_keeps_the_layer_pivot(self):
         pivot = (0.5, 2.0, -1.0)
         with open(self.path("Thing.lwo"), "wb") as f:
@@ -248,6 +248,56 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(link.run(self.host, "detach"), "Detached. Files kept")
         self.assertNotIn(link.TAG, self.host.tags[id])
         self.assertTrue(os.path.isfile(self.path("Thing.lwo")))
+
+
+def material(name, color, archive=True, texture=None):
+    """A material in the shape operandi.material_get gives."""
+    group = {"id": 5, "parent": None, "name": name,
+             "layer": {"blend": "Normal", "enable": True, "invert": False, "opacity": 1.0},
+             "kind": {"Group": {"tag": {"Name": name}, "tag_type": "Material"}},
+             "extras": {"tags": [{"kind": "LWO3.SURF.v1.0", "value": "AAAA" + color}]} if archive else {}}
+    mat = {"id": 6, "parent": 5, "name": name + " Material",
+           "layer": {"blend": "Normal", "enable": True, "invert": False, "opacity": 1.0},
+           "kind": {"Material": dict({k: 0.0 for k in materials.BASIC + materials.IMPORTED},
+                                     diffuse_color=[float(color == "red"), 0.0, 0.0],
+                                     shading_model="Principled", double_sided=True,
+                                     openpbr={"subsurface_albedo": [0.8] * 3,
+                                              "subsurface_uses_diffuse": False}),
+                    }}
+    return {"group": group, "layers": [mat], "images": {}, "locators": {}}
+
+
+class MaterialTests(unittest.TestCase):
+    def test_receive_copies_surface_values_and_keeps_native_ones(self):
+        old = material("Paint", "grey")
+        new = material("Paint", "red")
+        new["layers"][0]["kind"]["Material"]["double_sided"] = False
+        changes = materials.plan_one("Paint", old, new)
+        got = changes["layers"][0]["kind"]["Material"]
+        self.assertEqual(got["diffuse_color"], [1.0, 0.0, 0.0])
+        self.assertTrue(got["double_sided"])  # a native-only setting stays
+        self.assertEqual(changes["layers"][0]["id"], 6)
+        self.assertEqual(changes["group"]["extras"]["tags"][0]["value"], "AAAAred")
+
+    def test_a_different_structure_is_refused(self):
+        old = material("Paint", "grey")
+        new = material("Paint", "red")
+        new["layers"].append(dict(new["layers"][0], id=7))
+        with self.assertRaisesRegex(LinkError, "different layer structure"):
+            materials.plan_one("Paint", old, new)
+
+    def test_an_incoming_surface_needs_its_archive(self):
+        with self.assertRaisesRegex(LinkError, "unique material group"):
+            materials.plan_one("Paint", material("Paint", "grey"),
+                               material("Paint", "red", archive=False))
+
+    def test_approximate_exports_are_recognised(self):
+        self.assertFalse(materials.approximate(
+            ["Paint: No archived LWO3 surface. Converted to static Principled values. "
+             "Original network and unsupported inputs omitted"]))
+        self.assertTrue(materials.approximate(
+            ["Paint: Cyclic LWO3 network. Converted to static Principled values. "
+             "Original network and unsupported inputs omitted"]))
 
 
 class LayerTests(unittest.TestCase):

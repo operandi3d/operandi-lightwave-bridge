@@ -4,9 +4,8 @@ Compares the node graph and smoothing angle of each assigned surface, and
 the clip table. Layout adds preview chunks and expands default Principled
 attributes on its first save, so those are left out of the comparison.
 
-Moving material edits between files (send or receive) is not part of this
-kit yet: that needs Operandi's LWO3 node-graph checks, which live in its
-LWO3 format code. Status still reports material changes and conflicts.
+Sending copies each used surface's node network and smoothing angle; the
+receiving file keeps its clips and other surface settings.
 """
 import hashlib
 import struct
@@ -94,9 +93,53 @@ class Surfaces(object):
         return _digest(out)
 
     def update(self, source):
-        from .lwo3 import LinkError
-        raise LinkError("Material transfers are not in this version of the kit. "
-                        "Send or receive the other channels")
+        """Chunk index -> new SURF chunk: each used surface's node network
+        and smoothing angle taken from `source`. Everything else in the
+        surface (shaders, headers, other settings) and the clip table stay.
+        The caller checks the result reads back and uses no new images."""
+        from .lwo3 import LinkError, form, values
+        if self.dependent or source.dependent or self.clips != source.clips:
+            raise LinkError("Linked material dependencies or clips changed")
+        changes = {}
+        for name in sorted(self.used):
+            if name not in self.table or name not in source.table:
+                raise LinkError(INVALID)
+            index, fields = self.table[name]
+            other = source.table[name][1]
+            graph, after = _network(fields), _network(other)
+            current = _field_or_error(fields, b"SMAN")
+            angle = _field_or_error(other, b"SMAN")
+            if current == angle and (graph == after or _same(graph, after)):
+                continue
+            if len(angle) != 4:
+                raise LinkError(INVALID)
+            values(angle)
+            body = bytearray()
+            for f in fields:
+                if f.id == b"FORM" and f.data.startswith(b"NODS"):
+                    body += form(b"NODS", after)
+                elif f.id == b"SMAN":
+                    body += b"SMAN\0\0\0\x04" + angle
+                else:
+                    body += f.raw
+            changes[index] = form(b"SURF", bytes(body))
+        return changes
+
+
+def _network(fields):
+    from .lwo3 import LinkError
+    found = [f.data[4:] for f in fields if f.id == b"FORM" and f.data.startswith(b"NODS")]
+    if len(found) != 1:
+        raise LinkError(INVALID)
+    return found[0]
+
+
+def _same(a, b):
+    from .lwo3 import LinkError
+    try:
+        return canonical(a) == canonical(b)
+    except ValueError:
+        raise LinkError(INVALID)
 
 
 def _field_or_error(fields, id):

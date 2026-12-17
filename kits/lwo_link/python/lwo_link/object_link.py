@@ -14,7 +14,7 @@ import os
 import shutil
 import tempfile
 
-from . import files, layers, lwo3, shot
+from . import files, layers, lwo3, materials, shot
 from .lwo3 import LinkError
 
 TAG = "LWO.LINK.v2"
@@ -22,9 +22,8 @@ CHANNELS = lwo3.CHANNELS
 OWNERS = ("shared", "operandi", "layout")
 MISSING = "Select an original linked mesh"
 INVALID = "Incomplete or mismatched LWO link. Restore the original items or detach"
-# Channels whose transfer this kit can do so far. Materials need a hook
-# that reads and replaces one material, which Operandi doesn't offer yet.
-READY = ("geometry", "uv", "weights", "morphs")
+# Channels whose transfer this kit can do so far.
+READY = CHANNELS
 
 
 def channel_list(text):
@@ -38,13 +37,14 @@ def channel_list(text):
 
 class Link(object):
     FIELDS = ("token", "ids", "pivots", "object", "shot", "targets",
-              "local", "remote", "revision", "channel_state")
+              "local", "remote", "native_materials", "revision", "channel_state")
 
     def __init__(self, **fields):
         self.token = files.unique()
         self.ids, self.pivots, self.targets = [], [], []
         self.object, self.shot = "", None
         self.local, self.remote = {}, {}
+        self.native_materials = ""
         self.revision = 1
         self.channel_state = {}
         for key, value in fields.items():
@@ -198,7 +198,7 @@ def export(host, link):
     folder = tempfile.mkdtemp(prefix="lwo-link-")
     try:
         path = os.path.join(folder, "link.lwo")
-        host.export_file(path, format="lwo3", items=link.ids, local=True)
+        notes = host.export_file(path, format="lwo3", items=link.ids, local=True) or []
         with open(path, "rb") as f:
             data = f.read()
     finally:
@@ -207,7 +207,38 @@ def export(host, link):
     expected = sum(len(host.mesh_get(id)["polygons"]) for id in link.ids)
     if layers.polygon_count(data) != expected:
         raise LinkError("Cannot link a mesh with omitted polygons")
-    return data
+    return data, notes
+
+
+def check_images(host, path, merged):
+    """The sent file must read back, and each surface may only use images
+    the receiving file already has: a new image needs a clip Layout can't
+    get from a link."""
+    folder = tempfile.mkdtemp(prefix="lwo-link-")
+    try:
+        sent = os.path.join(folder, "sent.lwo")
+        with open(sent, "wb") as f:
+            f.write(merged)
+        after = host.file_materials(sent)["materials"]
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    before = host.file_materials(path)["materials"]
+    for name, m in after.items():
+        known = set((before.get(name) or {}).get("images", {}).values())
+        if not set(m.get("images", {}).values()) <= known:
+            raise LinkError("Linked image paths or colour settings changed")
+
+
+def inspect_local(host, link, data):
+    """The Operandi side's fingerprints. A material edit with no LWO3 form
+    still blocks an incoming material update: it shows as a local change."""
+    local = lwo3.inspect(data)
+    native = materials.fingerprint(host, materials.used_tags(host, link.ids))
+    native_only = (link.native_materials != native
+                   and local.get("materials") == link.local.get("materials"))
+    if native_only:
+        local["materials"] = "native-" + native
+    return local, native_only
 
 
 # -- receiving into the linked meshes ------------------------------------------
@@ -221,9 +252,15 @@ def receive(host, link, path, channels):
     """The chosen channels of `path` written into the linked meshes, as
     part of the command's one undo step. Point order and polygons must
     match exactly."""
-    incoming = host.file_meshes(path)["meshes"]
+    found = host.file_meshes(path)
+    incoming = found["meshes"]
+    if "weights" in channels:
+        for note in found.get("notes", []):
+            if "per-polygon values of weight map" in note:
+                raise LinkError("Cannot safely receive. %s" % note)
     if len(incoming) != len(link.ids):
         raise LinkError("Linked layer count changed")
+    updates = []
     for id, src in zip(link.ids, incoming):
         dst = host.mesh_get(id, data=True)
         if len(dst["points"]) != len(src["points"]) or \
@@ -239,8 +276,11 @@ def receive(host, link, path, channels):
         if "morphs" in channels:
             _keep_names("morph target", dst.get("morphs", {}), src.get("morphs", {}))
             update["morphs"] = src.get("morphs", {})
-        points = src["points"] if "geometry" in channels else dst["points"]
+        updates.append((id, src["points"] if "geometry" in channels else dst["points"], update))
+    plans = materials.plan(host, link.ids, incoming, path) if "materials" in channels else []
+    for id, points, update in updates:
         host.mesh_set(points, item=id, **update)
+    materials.apply(host, plans)
 
 
 # -- the actions ---------------------------------------------------------------
@@ -271,7 +311,8 @@ def start(host, action, file, shot_path, batch):
     if tagged:
         raise LinkError("Already linked. Detach first")
     link = Link(ids=ids, object=object, pivots=pivots or [bytes(12).hex()] * len(ids))
-    data = export(host, link)
+    data, notes = export(host, link)
+    link.native_materials = materials.fingerprint(host, materials.used_tags(host, ids))
     link.local = lwo3.inspect(data)
     if raw is None:
         batch.add(object, data)
@@ -283,7 +324,7 @@ def start(host, action, file, shot_path, batch):
         attach(link, shot_path, batch)
     commit(host, link, batch)
     return "Linked %d layers at %s. %s" % (
-        len(ids), object, "" if create else "Select a linked mesh to update")
+        len(ids), object, ". ".join(notes) if create else "Select a linked mesh to update")
 
 
 def _import_layers(host, path, count):
@@ -392,8 +433,8 @@ def update(host, action, file, shot_path, channels, replace, batch):
             attach(link, shot_path, batch)
         commit(host, link, batch)
         return "Reconnected %s" % link.object
-    data = export(host, link)
-    local = lwo3.inspect(data)
+    data, notes = export(host, link)
+    local, native_only = inspect_local(host, link, data)
     if local.get("topology") != link.local.get("topology") or \
             remote.get("topology") != link.remote.get("topology"):
         raise LinkError("Topology, point order or layer identity changed. Create a separate link")
@@ -411,23 +452,39 @@ def update(host, action, file, shot_path, channels, replace, batch):
             commit(host, link, batch)
         return "No changes. " + link.status(local, remote)
     _not_yet(changed)
+    material_edit = "materials" in changed
+    if action == "send" and material_edit and native_only:
+        raise LinkError("Local shader edits have no LWO3 representation. "
+                        "Send other channels separately")
+    if action == "send" and material_edit and materials.approximate(notes):
+        raise LinkError("Cannot safely replace a linked network with an approximate conversion")
     if action == "send":
         merged = lwo3.merge(raw, data, changed)
+        if material_edit:
+            check_images(host, path, merged)
         after_local, after_remote = local, lwo3.inspect(merged)
         stage(link, merged, batch)
     else:
-        lwo3.merge(data, raw, changed)
+        # Materials come in through Operandi's own material layers.
+        lwo3.merge(data, raw, [c for c in changed if c != "materials"])
         # Check the files are unchanged before touching the meshes.
         batch.publish()
         receive(host, link, path, changed)
-        after_local, after_remote = lwo3.inspect(export(host, link)), remote
+        after_local, after_remote = lwo3.inspect(export(host, link)[0]), remote
     for key in changed:
         link.local[key] = after_local[key]
         link.remote[key] = after_remote[key]
+    if material_edit:
+        link.native_materials = materials.fingerprint(host, materials.used_tags(host, link.ids))
     link.advance(changed)
     commit(host, link, batch)
-    return "%s %s. %s" % ("Sent" if action == "send" else "Received",
-                          ", ".join(changed), link.status(after_local, after_remote))
+    summary = "%s %s. %s" % ("Sent" if action == "send" else "Received",
+                             ", ".join(changed), link.status(after_local, after_remote))
+    if material_edit and action == "receive":
+        summary += " Surface values are approximate. The scene smoothing angle stays local."
+    if material_edit and action == "send":
+        summary += "".join(" " + n.strip().rstrip(".") + "." for n in notes if n.strip())
+    return summary
 
 
 def owners(host, action, channels):

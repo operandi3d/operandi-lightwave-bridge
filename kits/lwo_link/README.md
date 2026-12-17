@@ -1,8 +1,10 @@
 # LWO Link
 
-This kit adds ten palettes to **Kits > LWO Link**. It needs an Operandi build with kit Python's `file_meshes` and `export_file(items=...)`. Operandi's general `operandi.lwFile` command does the material, scene and rig exports. The link buttons (create, import, reconnect, checkpoint, check, send, receive, owners and detach) run this kit's own Python, `lwo_link.link`. Install the folder containing this `kit.toml` and enable **LWO Link**. The palettes use the host's API 2 file pickers and command buttons. Transfers run only when you click a button.
+This kit adds ten palettes to **Kits > LWO Link**. It needs an Operandi build with kit Python's `file_meshes`, `file_materials`, `material_get`/`material_set` and `export_file(items=...)`. Operandi's general `operandi.lwFile` command does the material, scene and rig exports. The link buttons (create, import, reconnect, checkpoint, check, send, receive, owners and detach) run this kit's own Python, `lwo_link.link`. Install the folder containing this `kit.toml` and enable **LWO Link**. The palettes use the host's API 2 file pickers and command buttons. Transfers run only when you click a button.
 
-**Still moving into the kit:** the `materials` channel, **Sync Checkpoint…**, **Review Shot Changes…** and **Import Sampled Rig…**. Their buttons say so instead of running. Geometry, UVs, weights and morphs transfer now.
+**Still moving into the kit:** **Sync Checkpoint…**, **Review Shot Changes…** and **Import Sampled Rig…**. Their buttons say so instead of running. Geometry, UVs, weights, morphs and materials transfer now.
+
+Materials: receiving updates the settings of the matching Shader Tree layers and keeps their place; a material whose layers no longer line up is refused. Sending copies each surface's node network and smoothing angle into the new revision. A send is refused when Operandi could only approximate the network, when the edit has no LWO3 form (renaming a layer, for example), or when the surface would need a picture the Layout file doesn't have.
 
 - **Create Link…** writes selected meshes into a new LWO3 file. Choose a new filename. Load it into a shot and save that shot if you want to link the scene too.
 - **Import or Reconnect…** opens an existing object and an optional matching shot. **Import and Link** adds layers. **Reconnect Selected Link** associates a selected link with a matching copy or attaches the shot. To start from Layout 2025, see [Operandi Checkpoint](layout/README.md).
