@@ -5,7 +5,7 @@ import sys
 import lwsdk
 
 __author__ = "Operandi"
-__version__ = "0.3"
+__version__ = "0.3.1"
 __date__ = "2026-12-17"
 __lwver__ = "2025"
 __plugindesc__ = "Receive an explicit model update on one selected prop"
@@ -61,7 +61,8 @@ def _connect():
         watcher = watchers[0]
         if watcher.listener is None:
             watcher.listener = _modules().Listener(lwsdk)
-        return watcher.listener.connect()
+        shot, model = watcher.listener.connect()
+        return shot, model, watcher.listener.session
 
     # ActivateMasterUnique can finish after the generic has returned. Pin
     # the current selection now, but require the Master before the first tick.
@@ -69,13 +70,13 @@ def _connect():
     if pending is not None:
         pending.stop()
     listener = _modules().Listener(lwsdk)
-    selection = listener.connect()
+    shot, model = listener.connect()
     setattr(sys, PENDING, listener)
     listener.registered = lambda: any(w.listener is listener for w in getattr(sys, STATE, []))
     if lwsdk.command("ActivateMasterUnique " + __pluginname__) != 1:
         listener.stop()
         raise ValueError("Could not start the Operandi Open Shot Master")
-    return selection
+    return shot, model, listener.session
 
 
 class OperandiConnect(lwsdk.IGeneric):
@@ -84,8 +85,9 @@ class OperandiConnect(lwsdk.IGeneric):
 
     def process(self, access):
         try:
-            shot, model = _connect()
-            lwsdk.LWMessageFuncs().info("Connected to Operandi", shot + "\n" + model)
+            shot, model, session = _connect()
+            title = "Operandi window " + session[:8].upper()
+            lwsdk.LWMessageFuncs().info(title, shot + "\n" + model)
         except Exception as error:
             lwsdk.LWMessageFuncs().error("Could not connect", str(error))
         return lwsdk.AFUNC_OK

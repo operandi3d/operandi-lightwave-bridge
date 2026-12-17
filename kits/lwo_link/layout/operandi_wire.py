@@ -112,8 +112,9 @@ def _file_id(name):
     return "%s:%s" % (info.st_dev, info.st_ino)
 
 
-def invite(key, shot, model, target, active):
-    return dict(version=VERSION, key=token(key), shot=identity(shot), model=identity(model),
+def invite(key, shot, model, target, active, session):
+    return dict(version=VERSION, key=token(key), session=token(session),
+                shot=identity(shot), model=identity(model),
                 target=target, active=identity(active), active_name=os.path.basename(active),
                 model_sha=digest(read(model)),
                 shot_sha=digest(read(shot)), shot_id=_file_id(shot), model_id=_file_id(model))

@@ -28,18 +28,24 @@ def stop():
 
 
 def link(action="", file="", shot="", channels="geometry", replace="false", send="",
-         receive="", mode="0"):
+         receive="", mode="0", window=""):
     """lwo_link.link action:<action> [file:] [shot:] [channels:] [replace:]
-    [send:] [receive:] [mode:]"""
+    [send:] [receive:] [mode:] [window:]"""
     import operandi  # inside Operandi only; the other modules test without it
     panel = "%s.%s" % (KIT, PANELS.get(action, "transfer"))
+    if action in open_layout.ACTIONS and window not in ("", None):
+        panel = KIT + ".live"
     if action in LATER:
         message = "This part of LWO Link isn't in this kit version yet"
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
         if action in open_layout.ACTIONS:
-            message = open_layout.run(operandi, action)
+            # UIC-116. A previous success must not look like this send's receipt.
+            if action in ("openSend", "openRevert", "openConfirm"):
+                operandi.panel_set(panel, "status", "Checking the open Layout shot. "
+                                   "Wait for confirmation before saving or making more edits.")
+            message = open_layout.run(operandi, action, window)
         elif action in new_scene.ACTIONS:
             message = new_scene.run(operandi, action, shot or "", mode)
         elif action == "sampledRig":

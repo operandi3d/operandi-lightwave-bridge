@@ -46,7 +46,7 @@ class Listener(object):
 
     def offer(self, shot, model):
         key = wire.new_id()
-        self.card = wire.invite(key, shot, model, self.target, self.active_shot)
+        self.card = wire.invite(key, shot, model, self.target, self.active_shot, self.session)
         self.shot, self.model = shot, model
         self.ad = wire.path(key, "listen")
         self.request = wire.path(key, "request")
@@ -64,6 +64,7 @@ class Listener(object):
         if not apply.same(os.path.dirname(self.active_shot), os.path.dirname(model)):
             raise ValueError("Keep the shot and object in the same directory")
         self.closed = False
+        self.session = wire.new_id()
         self.offer(self.active_shot, model)
         try:
             self.pulse = pulse.start(self.tick)
@@ -90,7 +91,7 @@ class Listener(object):
         wire.check_deadline(request)
         if (not self.valid() or request["invite"] != self.card
                 or self.card != wire.invite(self.card["key"], self.shot, self.model,
-                                            self.target, self.active_shot)
+                                            self.target, self.active_shot, self.session)
                 or not apply.same(apply.current(self.lw, self.target), self.model)
                 or os.path.lexists(wire.path(request["ticket"], "cancel"))):
             raise ValueError("Connection or linked files changed. Check the shot and reconnect")

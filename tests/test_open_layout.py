@@ -46,6 +46,9 @@ class ClientHost(ModelHost):
             _, self.tags = self.steps.pop()
             self.mark += 1
 
+    def panel_choices(self, panel, key, names):
+        self.status[panel, key + ".choices"] = names
+
     def panel_set(self, panel, key, message):
         self.status[panel, key] = message
 
@@ -87,6 +90,11 @@ class OpenLayoutTests(unittest.TestCase):
             lwo_link.link(action=action)
         return self.host.status["lwo_link.transfer", "status"]
 
+    def live(self, action, window=0):
+        with patch.dict(sys.modules, {"operandi": self.host}), contextlib.redirect_stdout(None):
+            lwo_link.link(action=action, window=str(window))
+        return self.host.status["lwo_link.live", "status"]
+
     def refuse(self, action, error, reason):
         before = self.host.history(), self.record().to_json()
         with self.assertRaisesRegex(error, reason):
@@ -94,10 +102,10 @@ class OpenLayoutTests(unittest.TestCase):
         self.assertRegex(self.host.status["lwo_link.transfer", "status"], reason)
         self.assertEqual(before, (self.host.history(), self.record().to_json()))
 
-    def invite(self, key=None, record=None, target="10000000"):
+    def invite(self, key=None, record=None, target="10000000", session=None):
         key = key or self.key
         record = record or self.record()
-        card = self.wire.invite(key, record.shot, record.object, target, str(self.shot))
+        card = self.wire.invite(key, record.shot, record.object, target, str(self.shot), session or key)
         entry = self.wire.path(key, "listen")
         if os.path.lexists(entry):
             os.remove(entry)
@@ -107,7 +115,7 @@ class OpenLayoutTests(unittest.TestCase):
     def pending(self):
         return self.wire.path(self.record().token, "pending")
 
-    def respond(self, *, corrupt_hash=False, status="updated", active_card=True):
+    def respond(self, *, corrupt_hash=False, status="updated", active_card=True, session=None):
         wire = self.wire
         current = self.record()
         request_path = wire.path(self.key, "request")
@@ -124,7 +132,7 @@ class OpenLayoutTests(unittest.TestCase):
             wire.publish(model, data)
             wire.publish(scene_path, scene)
             if active_card:
-                self.invite(record=object_link.Link(object=model, shot=scene_path))
+                self.invite(record=object_link.Link(object=model, shot=scene_path), session=session)
             reply.update(model_sha=wire.digest(b"wrong" if corrupt_hash else data),
                          shot_sha=wire.digest(scene))
         else:
@@ -168,6 +176,82 @@ class OpenLayoutTests(unittest.TestCase):
         self.refuse("openSend", object_link.LinkError, "Check Connection")
         self.assertFalse(list(self.inbox.glob("*.request")))
 
+    def test_dedicated_palette_routes_to_checked_window_only(self):
+        self.invite()
+        other = self.wire.new_id()
+        self.invite(key=other)
+        with self.assertRaisesRegex(object_link.LinkError, "Multiple Layout sessions"):
+            self.live("openPair")
+        choices = self.host.status[open_layout.LIVE, "window.choices"]
+        self.assertEqual(choices[0], open_layout.CHOOSE)
+        self.assertEqual(self.host.status[open_layout.LIVE, "window"], 0)
+        chosen = choices.index(self.key[:8].upper() + "  Scene.lws")
+        with self.assertRaisesRegex(object_link.LinkError, "Check Connection"):
+            self.live("openSend", chosen)
+        self.assertIn(str(self.shot), self.live("openPair", chosen))
+        self.assertEqual(self.host.status[open_layout.LIVE, "window"], chosen)
+        with self.assertRaisesRegex(object_link.LinkError, "Check Connection"):
+            self.live("openSend", 3 - chosen)
+        self.assertFalse(os.path.lexists(self.pending()))
+        with patch.object(open_layout, "_wait", side_effect=lambda path: self.respond()):
+            self.assertIn("Updated the open Layout prop", self.live("openSend", chosen))
+            self.move_point(4.)
+            self.assertIn("Updated the open Layout prop", self.live("openSend", chosen))
+        self.assertFalse(os.path.lexists(self.wire.path(other, "request")))
+
+    def test_disappearing_choice_cannot_select_a_different_session(self):
+        old = self.invite()
+        self.invite(key=self.wire.new_id())
+        with self.assertRaisesRegex(object_link.LinkError, "Multiple Layout sessions"):
+            self.live("openPair")
+        choices = self.host.status[open_layout.LIVE, "window.choices"]
+        chosen = choices.index(self.key[:8].upper() + "  Scene.lws")
+        os.remove(old)
+        with self.assertRaisesRegex(object_link.LinkError, "chosen Layout window changed"):
+            self.live("openPair", chosen)
+        with self.assertRaisesRegex(object_link.LinkError, "Check Connection"):
+            self.live("openSend")
+        self.assertFalse(list(self.inbox.glob("*.request")))
+
+    def test_new_window_requires_review_and_duplicate_codes_refuse(self):
+        self.invite()
+        self.live("openPair")
+        self.assertEqual(self.host.status[open_layout.LIVE, "window.choices"],
+                         [self.key[:8].upper() + "  Scene.lws"])
+        second = self.wire.new_id()
+        self.invite(key=second)
+        with self.assertRaisesRegex(object_link.LinkError, "windows changed"):
+            self.live("openSend")
+        with self.assertRaisesRegex(object_link.LinkError, "Multiple Layout sessions"):
+            self.live("openPair")
+        self.invite(key=second, session=self.key[:8] + second[8:])
+        with self.assertRaisesRegex(object_link.LinkError, "codes overlap"):
+            self.live("openPair")
+        self.assertFalse(list(self.inbox.glob("*.request")))
+
+    def test_late_receipt_does_not_authorize_a_reopened_window(self):
+        self.invite()
+        self.live("openPair")
+        with patch.object(open_layout, "_wait"):
+            with self.assertRaisesRegex(object_link.LinkError, "unconfirmed"):
+                self.live("openSend")
+        self.respond(session=self.wire.new_id())
+        self.assertIn("Check Connection before", self.live("openConfirm"))
+        self.move_point(4.)
+        with self.assertRaisesRegex(object_link.LinkError, "Check Connection"):
+            self.live("openSend")
+        self.assertFalse(os.path.lexists(self.pending()))
+
+    def test_legacy_host_refuses_other_link_before_submission(self):
+        from dataclasses import replace
+        self.paired()
+        plan = open_layout.open_model.prepare(self.host, self.record().ids)
+        plan = replace(plan, following=(self.record(),))
+        with patch.object(open_layout.open_model, "prepare", return_value=plan):
+            self.refuse("openSend", object_link.LinkError, "several linked meshes")
+        self.assertFalse(os.path.lexists(self.pending()))
+        self.assertFalse(list(self.inbox.glob("*.request")))
+
     def test_changed_scene_or_invalid_selection_stops_before_request(self):
         self.paired()
         self.shot.write_bytes(self.original_scene + b"CurrentFrame 12\n")
@@ -205,9 +289,71 @@ class OpenLayoutTests(unittest.TestCase):
         self.assertEqual(self.host.mark, mark + 2)
         self.host.undo()
         self.assertEqual(self.record().to_json(), first.to_json())
-        self.refuse("openSend", object_link.LinkError, "Operandi Connect")
+        self.refuse("openSend", object_link.LinkError, "Restore it with Redo")
         self.assertTrue(Path(second.object).is_file())
         self.assertTrue(Path(second.shot).is_file())
+
+    def test_waiting_for_layout_never_shows_the_previous_success(self):
+        self.invite()
+        self.live("openPair")
+
+        def during_wait(path):
+            status = self.host.status[open_layout.LIVE, "status"]
+            self.assertIn("Wait for confirmation before saving", status)
+            self.assertNotIn("Updated the open", status)
+            self.respond()
+
+        with patch.object(open_layout, "_wait", side_effect=during_wait):
+            self.assertIn("Updated the open", self.live("openSend"))
+            self.move_point(3.)
+            self.assertIn("Updated the open", self.live("openSend"))
+            self.assertIn("Reverted", self.live("openRevert"))
+
+    def test_pending_reply_cannot_overwrite_new_ownership(self):
+        self.paired()
+        original = self.record()
+        changed = self.record()
+        changed.advance(["geometry"])
+        changed.channel_state["geometry"]["owner"] = "layout"
+
+        def during_wait(path):
+            self.respond()
+            object_link.save(self.host, changed)
+
+        with patch.object(open_layout, "_wait", side_effect=during_wait):
+            with self.assertRaisesRegex(object_link.LinkError, "links changed"):
+                self.press("openSend")
+        self.assertEqual(self.record().to_json(), changed.to_json())
+        self.assertTrue(os.path.lexists(self.pending()))
+        self.host.undo()
+        self.assertEqual(self.record().to_json(), original.to_json())
+        self.assertIn("Updated", self.press("openConfirm"))
+
+    def test_tool_started_during_wait_defers_publication(self):
+        self.paired()
+
+        def during_wait(path):
+            self.respond()
+            self.host.live_tool = True
+
+        with patch.object(open_layout, "_wait", side_effect=during_wait):
+            self.refuse("openSend", self.host.CommandError, "active tool")
+        self.host.live_tool = False
+        self.assertIn("Updated", self.press("openConfirm"))
+
+    def test_old_cleanup_preserves_newer_pending_and_request(self):
+        self.paired()
+        with patch.object(open_layout, "_wait"):
+            self.refuse("openSend", object_link.LinkError, "unconfirmed")
+        old = self.wire.load(self.pending())
+        self.press("openCancel")
+        self.paired()
+        with patch.object(open_layout, "_wait"):
+            self.refuse("openSend", object_link.LinkError, "unconfirmed")
+        current = self.wire.load(self.pending())
+        open_layout._cleanup(self.pending(), old)
+        self.assertEqual(self.wire.load(self.pending()), current)
+        self.assertEqual(self.wire.load(self.wire.path(self.key, "request")), current)
 
     def test_pending_request_blocks_resend_and_can_finish_from_late_reply(self):
         self.paired()

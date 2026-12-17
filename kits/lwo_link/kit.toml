@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.3.0"
+version = "0.3.1"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
@@ -18,12 +18,16 @@ path = "python"
 name = "link"
 label = "LWO Link"
 description = "Create, check and transfer an LWO3 object link."
-args = ["action", "file", "shot", "channels", "replace", "send", "receive", "mode"]
+args = ["action", "file", "shot", "channels", "replace", "send", "receive", "mode", "window"]
 
 # UIC-03, UIC-105, UIC-116. A check always precedes publication.
 [[menu]]
 path = "LWO Link/New Layout Scene…"
 command = "layout.window hash:kit.lwo_link.newScene"
+
+[[menu]]
+path = "LWO Link/Send to Layout…"
+command = "layout.window hash:kit.lwo_link.live"
 
 [[menu]]
 path = "LWO Link/Create Link…"
@@ -143,6 +147,42 @@ command = "lwo_link.link action:reconnect"
 [[panel.button]]
 label = "Use New Checkpoint"
 command = "lwo_link.link action:checkpoint"
+
+# UIC-03, UIC-105, UIC-116. Keep the live target in its own palette.
+[[panel]]
+id = "live"
+label = "Send to Layout"
+status = """In Layout, select the prop and run Operandi Connect.
+Select its linked mesh here and check the connection."""
+
+[[panel.field]]
+key = "window"
+label = "Window"
+kind = "choice"
+choices = ["Check Connection first"]
+default = 0
+
+[[panel.button]]
+label = "Check Connection"
+command = "lwo_link.link action:openPair"
+
+[[panel.button]]
+label = "Update Layout"
+command = "lwo_link.link action:openSend"
+
+[[panel.button]]
+label = "Revert Layout Update"
+command = "lwo_link.link action:openRevert"
+
+[[panel.button]]
+section = "Pending Update"
+label = "Check Last Update"
+command = "lwo_link.link action:openConfirm"
+
+[[panel.button]]
+section = "Pending Update"
+label = "Cancel Pending Update"
+command = "lwo_link.link action:openCancel"
 
 [[panel]]
 id = "transfer"

@@ -1,6 +1,6 @@
 # Operandi LightWave Bridge
 
-Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds eleven panels in Operandi. Layout companions update an open prop, create checkpoints, report changes and sample joint motion.
+Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds twelve panels in Operandi. Layout companions update an open prop, create checkpoints, report changes and sample joint motion.
 
 **Development preview.** The kit needs an Operandi build with LightWave file support and the [kit Python APIs](https://github.com/operandi3d/operandi/pull/1583), LWSC 8 scene export and object-space MDD export. The link, shot revisions and skeleton transfer live in the kit.
 
@@ -20,7 +20,7 @@ For several independent object files, use **Create Link…** once per object. Lo
 
 Live updates are an experimental preview for macOS with Layout 2025.0.5. Try it on disposable work copies. Use saved revisions on Windows.
 
-Start with a saved work copy and one linked prop. In Layout [register the companion](kits/lwo_link/layout/README.md#connect-an-open-prop) and run **Operandi Connect** for the prop. In Operandi select the matching mesh and click **Transfer Changes… → Check Connection**. Finish the modeling tool and click **Update Layout**. Use the [artist walkthrough](kits/lwo_link/README.md#update-one-prop-in-an-open-layout-shot) for supported edits, backups and recovery. Sending from **Review Shot Changes…** remains paused.
+Start with a saved work copy and one linked prop. In Layout [register the companion](kits/lwo_link/layout/README.md#connect-an-open-prop) and run **Operandi Connect** for the prop. In Operandi select the matching mesh and click **Send to Layout… → Check Connection**. Finish the modeling tool and click **Update Layout**. Use the [artist walkthrough](kits/lwo_link/README.md#update-one-prop-in-an-open-layout-shot) for supported edits, backups and recovery. Sending from **Review Shot Changes…** remains paused.
 
 ### Start with an existing Layout shot
 

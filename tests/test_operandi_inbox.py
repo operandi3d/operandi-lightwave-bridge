@@ -90,6 +90,7 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.swaps(), [model])
         self.assertFalse(Path(wire.path(key, "listen")).exists())
         self.assertNotEqual(self.listener.card["key"], key)
+        self.assertEqual(self.listener.card["session"], card["session"])
         self.assertEqual(list(wire.matches(shot, model, _TARGET)), [self.listener.card])
         self.assertEqual(self.lw.chosen, [_CAMERA])
 
@@ -146,6 +147,7 @@ class InboxTests(unittest.TestCase):
         self.assertFalse(Path(wire.path(old["key"], "listen")).exists())
         fresh = self.connect()
         self.assertNotEqual(fresh["key"], old["key"])
+        self.assertNotEqual(fresh["session"], old["session"])
         self.assertTrue(self.listener.tick())
         self.assertEqual(self.lw.calls, [])
         self.send(old)
