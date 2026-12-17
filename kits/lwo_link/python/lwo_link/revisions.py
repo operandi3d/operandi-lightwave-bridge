@@ -16,7 +16,7 @@ def cancel():
 
 def _same_shot(a, b):
     if a and b:
-        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+        return shot.same_file(a, b)
     return False
 
 
@@ -57,16 +57,50 @@ def _collect(host, file, shot_path):
     for value, record in list(chosen.items()) + list(following.items()):
         if any(tagged.get(i) != value for i in record.ids):
             raise LinkError(link.INVALID)
-        name = os.path.normcase(os.path.realpath(files.checked(record.object, "lwo")))
+        path = files.checked(record.object, "lwo")
+        try:
+            stat = os.stat(path)
+            name = (stat.st_dev, stat.st_ino)
+        except OSError:
+            # Reconnect can point a missing original at its new location.
+            name = os.path.normcase(os.path.realpath(path))
         if name in seen:
             raise LinkError("Two links refer to the same Layout object. Resolve the duplicate first")
         seen.add(name)
     return list(chosen.values()), list(following.values()), source
 
 
+def followers(host, adopted, batch, *, paired=False):
+    """Move the other links only if the destination still loads their
+    original objects with the same IDs and layer numbers. The selected
+    link may already name a new, as yet unpublished, object."""
+    if not adopted.shot:
+        return []
+    chosen, following, _ = _collect(host, "", adopted.shot)
+    if not paired and sync.paired_with(chosen + following):
+        raise LinkError("Stop Sync before changing this shot")
+    scene = batch.read(adopted.shot)
+    for other in following:
+        if shot.same_file(adopted.object, other.object):
+            raise LinkError("Two links would refer to the same Layout object")
+        link.attach(other, adopted.shot, batch, scene)
+    return following
+
+
+def publish(host, batch, records):
+    def commit():
+        with host.undo_group("Update Layout links"):
+            for record in records:
+                link.save(host, record)
+
+    batch.publish(commit)
+
+
 class Revision:
     def __init__(self, host, file, shot_path):
         self.chosen, self.following, self.source = _collect(host, file, shot_path)
+        if shot_path and self.chosen[0].shot and not _same_shot(shot_path, self.chosen[0].shot):
+            raise LinkError("Reconnect the linked shot before changing the source")
         self.records = self.chosen + self.following
         self.batch = files.Batch()
         self.scene = self.batch.read(self.source) if self.source else None
@@ -97,7 +131,7 @@ class Revision:
         if remote["topology"] != record.remote["topology"]:
             raise LinkError("Layout changed topology or surface assignments. Keep both files "
                             "and review the Layout model separately")
-        data, notes = link.export(host, record, verify_base=action == "sendModel")
+        data, notes = link.export(host, record)
         local, native_only = link.inspect_local(host, record, data)
         self.inputs.append((lwo3.digest(data), native_only))
         self.summary.append("%s — revision %d, %d layer(s), %d shot use(s)" %
@@ -140,12 +174,7 @@ class Revision:
             for record in self.records:
                 record.shot = new
 
-        def commit():
-            with host.undo_group("Send Layout model changes"):
-                for record in self.records:
-                    link.save(host, record)
-
-        self.batch.publish(commit)
+        publish(host, self.batch, self.records)
         return ("\nOpen this shot in Layout  " + self.records[0].shot if self.source else "")
 
 

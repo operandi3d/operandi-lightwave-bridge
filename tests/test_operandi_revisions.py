@@ -69,11 +69,60 @@ assert tags() == after
 (root / "tags.json").write_text(json.dumps(after))
 """
 
-REOPEN = """
+REOPEN = r"""
 ids = [i["id"] for i in op.items() if link.TAG in (i.get("tags") or {})]
 assert len(ids) == 2
 assert tags() == json.loads((root / "tags.json").read_text())
 assert link.run(op, "status").count("up to date") == 2
+before = tags()
+op.select_items([ids[0]])
+saved = root / "Later.lws"
+saved.write_bytes(Path(link.Link.from_json(before[0]).shot).read_bytes() + b"ZoomFactor 3\n")
+link.run(op, "reconnect", shot_path=str(saved))
+after = tags()
+assert all(link.Link.from_json(value).shot == str(saved) for value in after)
+op.undo()
+assert tags() == before
+op.redo()
+assert tags() == after
+"""
+
+PAIRED = r"""
+from lwo_link import lwo3, sync
+ids = [i["id"] for i in op.items() if link.TAG in (i.get("tags") or {})]
+op.select_items([ids[1]])
+before = tags()
+record = link.Link.from_json(before[1])
+shot = Path(record.shot)
+obj = Path(record.object)
+watch = "a" * 32
+invite = shot.with_name(shot.stem + "-watch-" + watch + ".lwobs")
+info = dict(version=1, watch=watch, target="10000001", object_key=sync.key(str(obj)),
+            shot_key=sync.key(str(shot)), object_sha=lwo3.digest(obj.read_bytes()),
+            shot_sha=lwo3.digest(shot.read_bytes()))
+invite.write_text(json.dumps(info))
+sync.pair(op, str(invite))
+token = "b" * 32
+copy = obj.with_name(obj.stem + "-checkpoint-" + token + ".lwo")
+copy.write_bytes(obj.read_bytes())
+take = shot.with_name(shot.stem + "-checkpoint-" + token + ".lws")
+take.write_bytes(shot.read_bytes().replace(obj.as_posix().encode(), copy.as_posix().encode()))
+notice = dict(peer=json.loads(invite.with_suffix(".lwack").read_text()), events=3,
+              checkpoint=token, object_sha=lwo3.digest(copy.read_bytes()),
+              shot_sha=lwo3.digest(take.read_bytes()))
+invite.with_suffix(".lwnote").write_text(json.dumps(notice))
+points = op.mesh_get(ids[1])["points"]
+points[1] = (3., 0., 0.)
+op.mesh_set(points, item=ids[1])
+sync.check(op)
+sync.apply(op, "geometry", "", False)
+base, hat = [link.Link.from_json(tag) for tag in tags()]
+assert base.shot == hat.shot and hat.shot != str(shot)
+assert b"ZoomFactor 3" in Path(hat.shot).read_bytes()
+sync.rollback(op)
+assert tags() == before and Path(hat.shot).exists() and Path(hat.object).exists()
+assert op.mesh_get(ids[1])["points"][1][0] == 3.
+sync.stop(op)
 """
 
 ASSIGN = """
@@ -129,11 +178,12 @@ def tags():
                 {"tool": "scene_save", "arguments": {"path": scene}},
                 {"tool": "scene_load", "arguments": {"path": scene}},
                 {"tool": "python_run", "arguments": {"code": setup + REOPEN}},
+                {"tool": "python_run", "arguments": {"code": setup + PAIRED}},
                 {"tool": "python_run", "arguments": {"code": setup + ASSIGN}},
             ]))
             result = subprocess.run([HOST, "--recipe", str(recipe)], capture_output=True,
                                     env=dict(os.environ, OPERANDI_DEV_DATA=folder), text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             rows = [json.loads(line) for line in result.stdout.splitlines()]
-            self.assertEqual(len(rows), 5)
+            self.assertEqual(len(rows), 6)
             self.assertTrue(all(row["ok"] for row in rows), result.stdout)

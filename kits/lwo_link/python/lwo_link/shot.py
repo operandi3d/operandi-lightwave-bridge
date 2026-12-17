@@ -61,11 +61,11 @@ def _safe(name):
             and not any(ord(c) < 32 or ord(c) == 127 for c in name))
 
 
-def _same(a, b):
+def same_file(a, b):
     if a == b:
         return True
     try:
-        return os.path.realpath(a) == os.path.realpath(b) and os.path.exists(a) and os.path.exists(b)
+        return os.path.samefile(a, b)
     except OSError:
         return False
 
@@ -143,9 +143,9 @@ def _select(scene, old, dir, new):
             # rest is a slice of the stripped line: find where it starts.
             rest_at = line_start + line.index(text) + (len(text) - len(rest))
             ref = _reference(dir, rest, rest_at, "%08x:%d" % (id, layer))
-            if new is not None and _same(str(new), ref.path):
+            if new is not None and same_file(str(new), ref.path):
                 raise LinkError("Layout already references the proposed destination")
-            if _same(old, ref.path):
+            if same_file(old, ref.path):
                 selected.append(ref)
         elif command.startswith(b"LoadObject"):
             raise LinkError(MALFORMED)
@@ -178,7 +178,7 @@ def _reference(dir, rest, at, key):
         sibling = os.path.join(dir, path)
         content = os.path.join(os.path.dirname(dir), path)
         content = content if os.path.isfile(content) else None
-        if os.path.isfile(sibling) and content and not _same(sibling, content):
+        if os.path.isfile(sibling) and content and not same_file(sibling, content):
             raise LinkError(BAD_PATH)
         path = content if (not os.path.isfile(sibling) and content) else sibling
     return Reference(key, at, at + len(raw_bytes), path, mac)

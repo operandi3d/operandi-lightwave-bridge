@@ -162,11 +162,11 @@ def save(host, link):
         host.set_tag(id, TAG, value)
 
 
-def commit(host, link, batch):
-    """Publish the new files first, then write the record: a failed
-    publish leaves the record pointing at files that exist."""
-    batch.publish()
-    save(host, link)
+def commit(host, link, batch, following=()):
+    from . import revisions
+    for other in following:
+        other.shot = link.shot
+    revisions.publish(host, batch, [link, *following])
 
 
 def detach(host):
@@ -191,7 +191,7 @@ def detach(host):
 
 # -- the Operandi side as an LWO3 object ---------------------------------------
 
-def export(host, link, verify_base=False):
+def export(host, link):
     """The linked meshes as one LWO3 object, a layer per mesh in link
     order, each at its original pivot."""
     kinds = {i["id"]: i.get("kind") for i in host.items()}
@@ -202,8 +202,7 @@ def export(host, link, verify_base=False):
     try:
         path = os.path.join(folder, "link.lwo")
         notes = host.export_file(path, format="lwo3", items=link.ids, local=True) or []
-        if verify_base:
-            layers.verify_base(host, link.ids, path)
+        layers.verify_base(host, link.ids, path)
         with open(path, "rb") as f:
             data = f.read()
     finally:
@@ -422,7 +421,12 @@ def changes(link, action, channels, replace, local, remote):
 
 
 def update(host, action, file, shot_path, channels, replace, batch):
+    from . import revisions, sync
     link = selected_link(host)
+    if sync.paired_with([link]):
+        raise LinkError("Stop Sync before changing a paired link")
+    if action == "receive" and shot_path and link.shot and not shot.same_file(link.shot, shot_path):
+        raise LinkError("Reconnect the linked shot before receiving from a different shot")
     files.checked(link.object, "lwo")
     path = files.checked(file, "lwo") if file else link.object
     if path != link.object and action not in ("reconnect", "checkpoint"):
@@ -430,15 +434,24 @@ def update(host, action, file, shot_path, channels, replace, batch):
     raw = batch.read(path)
     remote = lwo3.inspect(raw)
     if action == "reconnect":
-        if remote != link.remote:
-            raise LinkError("Reconnect needs a copy matching the last linked revision")
+        # Saving the shot under a new name can keep the very same object
+        # with unreceived Layout edits. Moving to a different file must
+        # never make those edits disappear from the pending list.
+        if not shot.same_file(link.object, path):
+            if remote != link.remote:
+                raise LinkError("Reconnect needs a copy matching the last linked revision")
+            if os.path.exists(link.object) and lwo3.inspect(batch.read(link.object)) != link.remote:
+                raise LinkError("The original object has pending Layout edits. Receive them first")
+        elif remote["topology"] != link.remote["topology"]:
+            raise LinkError("Layout changed topology or surface assignments")
         if link.shot and not shot_path:
             raise LinkError("Choose the matching shot too")
         link.object = path
         if shot_path:
             attach(link, shot_path, batch)
-        commit(host, link, batch)
-        return "Reconnected %s" % link.object
+        following = revisions.followers(host, link, batch)
+        commit(host, link, batch, following)
+        return "Reconnected %s. %d other link(s) followed the shot." % (link.object, len(following))
     data, notes = export(host, link)
     local, native_only = inspect_local(host, link, data)
     if local.get("topology") != link.local.get("topology") or \
@@ -446,7 +459,7 @@ def update(host, action, file, shot_path, channels, replace, batch):
         raise LinkError("Topology, point order or layer identity changed. Create a separate link")
     if action == "checkpoint":
         checkpoint(link, path, shot_path, batch)
-        commit(host, link, batch)
+        commit(host, link, batch, revisions.followers(host, link, batch))
         return "Checkpoint linked. " + link.status(local, remote)
     if shot_path or link.shot:
         attach(link, shot_path or link.shot, batch)
@@ -524,7 +537,7 @@ ACTIONS = ("create", "import", "reconnect", "checkpoint", "status", "send", "sen
 def run(host, action, file="", shot_path="", channels="geometry", replace=False):
     """One LWO Link action. Returns the message for the panel's status
     line; raises LinkError, with nothing changed, when it refuses."""
-    from . import revisions
+    from . import revisions, sync
     if action == "cancelModel":
         revisions.cancel()
         return "Model check discarded. No files changed."
@@ -534,6 +547,9 @@ def run(host, action, file="", shot_path="", channels="geometry", replace=False)
     revisions.cancel()
     if action not in ACTIONS:
         raise LinkError("Unknown LWO Link action")
+    if action in ("detach", "ownOperandi", "ownLayout", "shareOwnership"):
+        if sync.paired_selection(host):
+            raise LinkError("Stop Sync before changing a paired link")
     if action == "detach":
         return detach(host)
     if action in ("owners", "ownOperandi", "ownLayout", "shareOwnership"):

@@ -88,8 +88,8 @@ def place(data, layer_pivots):
 
 
 def verify_base(host, ids, path):
-    """The exporter reads evaluated meshes. A topology send needs the
-    actual modeled points and faces, never an inadvertently posed mesh.
+    """The exporter reads evaluated meshes. A pose could otherwise replace
+    the rest shape on send or hide a pending modeling edit on receive.
     Check in item space before restoring the original file pivots."""
     meshes = host.file_meshes(path)["meshes"]
     if len(meshes) != len(ids):

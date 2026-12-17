@@ -199,7 +199,10 @@ def check(host):
     head = "%d callbacks. " % notice["events"]
     if not found:
         return head + "No channel changes. Original pair retained."
+    from . import revisions
+    following = revisions.followers(host, adopted, batch, paired=True)
     p.review = dict(adopted=adopted.to_json(), local=local, remote=remote, changes=found,
+                    following=[r.to_json() for r in following],
                     digests=(notice["object_sha"], notice["shot_sha"]))
     return head + "%s. Choose the channels to apply." % ", ".join(
         "%s %s" % (k, STATUS[v]) for k, v in sorted(found.items()))
@@ -242,14 +245,26 @@ def apply(host, send, receive, resolve):
         raise LinkError(REFRESH)
     picked = decisions(review["changes"], send, receive, resolve)
     p.review = None
-    return files.all_or_nothing(host, lambda: _apply(host, p, review, picked))
+
+    def apply_group():
+        with host.undo_group("Apply Layout checkpoint"):
+            return _apply(host, p, review, picked)
+
+    return files.all_or_nothing(host, apply_group)
 
 
 def _apply(host, p, review, picked):
     before = L.selected_link(host)
     mark = host.history()["mark"]
+    from . import revisions
     link = L.Link.from_json(review["adopted"])
-    batch = files.Batch()
+    batch = p.records()
+    if p.publication(batch) != p.notice:
+        raise LinkError(WRONG)
+    _verify(p.invitation, p.path, before, batch)
+    following = revisions.followers(host, link, batch, paired=True)
+    if [r.to_json() for r in following] != review["following"]:
+        raise LinkError(REFRESH)
     raw = batch.read(link.object)
     if (lwo3.digest(raw) != review["digests"][0]
             or lwo3.digest(batch.read(link.shot)) != review["digests"][1]):
@@ -273,7 +288,7 @@ def _apply(host, p, review, picked):
                                 (data, notes, local, native_only))
         reports.append("%s %s.%s" % ("Sent" if action == "send" else "Received",
                                      ", ".join(chosen), note))
-    L.commit(host, link, batch)
+    L.commit(host, link, batch, following)
     p.receipt = dict(mark=mark, link=link.to_json(), before=before.to_json())
     p.closed = True
     left = sorted(set(review["changes"]) - set(picked))
@@ -334,3 +349,10 @@ def paired_with(records):
     """Advancing a sibling shot must not silently invalidate a live pairing."""
     return (_paired is not None and not _paired.closed
             and any(r.token == _paired.peer["link"] for r in records))
+
+
+def paired_selection(host):
+    if _paired is None or _paired.closed:
+        return False
+    ids = L.Link.from_json(_paired.link).ids
+    return any(i["id"] in ids and i.get("selected") for i in host.items())

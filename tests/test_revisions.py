@@ -22,7 +22,7 @@ SHOT = (b"LWSC\r\n8\r\nLoadObjectLayer 1 10000000 Body.lwo\r\n"
         b"LoadObjectLayer 1 10000002 Hat.lwo\r\nAddCamera 30000000\r\n")
 
 
-class RevisionTests(unittest.TestCase):
+class ShotFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -63,6 +63,8 @@ class RevisionTests(unittest.TestCase):
             self.run_link(action, **args)
         self.assertEqual(before, self.snapshot())
 
+
+class RevisionTests(ShotFixture):
     @unittest.skipIf(sys.version_info < (3, 11), "Panel manifest needs tomllib")
     def test_panel_commands_review_cancel_and_send(self):
         import tomllib
