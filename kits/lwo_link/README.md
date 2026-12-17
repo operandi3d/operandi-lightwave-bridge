@@ -1,11 +1,14 @@
 # LWO Link
 
-This kit adds ten palettes to **Kits > LWO Link**. It needs an Operandi build with kit Python's `file_meshes`, `file_materials`, `material_get`/`material_set`, `history` and `export_file(items=...)`. Operandi's general `operandi.lwFile` command does the material, scene and rig exports. The link buttons (create, import, reconnect, checkpoint, check, send, receive, owners and detach) run this kit's own Python, `lwo_link.link`. Install the folder containing this `kit.toml` and enable **LWO Link**. The palettes use the host's API 2 file pickers and command buttons. Transfers run only when you click a button.
+Choose **System → Install Kit…** and open the `.opkit`. Restart Operandi after updating, then enable **LWO Link** under **System → Kits**. Start with [New Layout Scene](#new-layout-scene) for a new model or [update a saved Layout shot](#update-models-in-a-saved-layout-shot) for an existing link. Test on copies and keep earlier versions.
 
-**Still moving into the kit:** sending shot channels from **Review Shot Changes…** back to Layout. Checking a shot, setting owners and receiving from Layout work. Geometry, UVs, weights, morphs and materials transfer now, and **Sync Checkpoint…** and **Import Sampled Rig…** work. A pairing lasts until Stop Sync or until Operandi quits; after a restart, start a fresh observation in Layout.
+This kit adds eleven palettes to **Kits > LWO Link**. It needs an Operandi build with kit Python's `file_meshes`, `file_materials`, `material_get`/`material_set`, `history`, `export_file(items=...)`, `scene_snapshot`, animation queries, LWSC 8 export and object-space MDD export. Operandi's general `operandi.lwFile` command does the material, scene and rig exports. The link buttons (create, import, reconnect, checkpoint, check, send, receive, owners and detach) run this kit's own Python, `lwo_link.link`. The palettes use the host's API 2 file pickers and command buttons. Transfers run only when you click a button.
+
+Sending shot channels from **Review Shot Changes…** back to Layout is paused. Checking a shot, setting owners and receiving from Layout work. Geometry, UVs, weights, morphs and materials transfer now, and **Sync Checkpoint…** and **Import Sampled Rig…** work. A pairing lasts until Stop Sync or until Operandi quits; after a restart, start a fresh observation in Layout.
 
 Materials: receiving updates the settings of the matching Shader Tree layers and keeps their place; a material whose layers no longer line up is refused. Sending copies each surface's node network and smoothing angle into the new revision. A send is refused when Operandi could only approximate the network, when the edit has no LWO3 form (renaming a layer, for example), or when the surface would need a picture the Layout file doesn't have.
 
+- **New Layout Scene…** writes a [new shot with placed models](#new-layout-scene).
 - **Create Link…** writes selected meshes into a new LWO3 file. Choose a new filename. Load it into a shot and save that shot if you want to link the scene too.
 - **Import or Reconnect…** opens an existing object and an optional matching shot. **Import and Link** adds layers. **Reconnect Selected Link** associates a selected link with a matching copy or attaches the shot. To start from Layout 2025, see [Operandi Checkpoint](layout/README.md).
 - **Transfer Changes…** can [send several linked objects together](#update-models-in-a-saved-layout-shot). **Check Changes** reports differences for the selection. Enter one or more channel names separated by commas, such as `geometry,uv`. The other names are `weights`, `morphs` and `materials`. Send creates a new revision. Open the new shot or object separately. Receive reads one linked object from disk, so save changes there first.
@@ -27,6 +30,40 @@ Use the modeling pose for links. If a pose or Mesh Stack changes the exported po
 
 Save the native scene to keep the link. Each transfer covers the linked object, including its other layers. Review both copies before using **Resolve Conflicts**. Its buttons explicitly replace changes on the receiving side for the listed channels. That choice applies to one transfer. Changes to topology or incompatible dependencies can still block a transfer. **Detach Selected Link** leaves files on disk.
 
+## New Layout Scene
+
+Select the polygon meshes to send, plus any cameras and lights to bring along. Parent items come too. Choose **New Shot** in an existing folder, then choose **Send As**. Use a new filename. The kit writes an LWSC 8 scene and a same-name LWO3 object beside it. The scene places each model layer in its local hierarchy. Keep the files together and use the saved paths.
+
+| Send As | When to use it | What goes to Layout |
+| --- | --- | --- |
+| **Linked base model** | Keep modeling in Operandi | One linked object with one layer per polygon mesh, including mesh parents. Return to the modeling pose and disable any stack rows that change the shape first. |
+| **Frozen shape** | Send the visible result at this frame | A snapshot of the evaluated meshes with item motion. The stack, existing links and subsequent shape changes stay in Operandi. |
+| **Editable skeleton** | Pose and animate a skinned model in Layout | A linked rest mesh, named weight maps and editable forward-kinematic bones. Select just one skinned mesh in its rest pose. |
+| **Baked motion** | Finish animation in Operandi | Scene motion and one object-space MDD per polygon layer, with a JSON list of files and settings. Existing links stay unchanged. |
+| **Frame copies** | Render whole frames without loading MD Reader | A separate numbered LWS and LWO3 pair per frame. Each model has the evaluated point positions for that frame. |
+
+1. Press **Check New Scene**. Read the model names, item and layer IDs, frame range, cameras, lights, cache size and warnings. Scroll down to return to the controls. **Cancel Scene Check** clears the review. A check creates no published files.
+2. Click **Write New Scene**. A change to the mode, selection, contents or paths can require another check. Existing outputs stop the write. Undo and Redo affect the native links together and leave files on disk.
+3. Save your Operandi document. In Layout, load the new scene and check placement, surfaces and camera framing. Set the renderer, environment and passes in Layout. For later edits to a linked model, select only the linked meshes in Operandi and [update the saved shot](#update-models-in-a-saved-layout-shot).
+
+Instances and instancers can lose their relationship or expand into many copies. Send the source meshes or convert the copies to individual meshes first. Watch for conversion warnings about omitted faces, shader inputs, perspective projection and light falloff. Also check lens shifts, subdivision edges, image paths and any animated materials. Keep a copy of the native document with the full setup.
+
+### Pose and key an editable skeleton
+
+Use a connected skeleton of at least two joints with distinct weight maps, linear skinning and at least one positive influence per point. Use stationary mesh and skeleton parents with unit setup scales and zero pivots. The stored binding is used even if the Skin row is hidden. Bones with empty maps remain inactive. Reassign them in Layout or write a new skeleton if you paint those weights later. Joint animation, IK and constraint controls stay in Operandi.
+
+In Layout, select a bone, rotate it on a later frame and make a key. Save the shot, reopen it and verify the pose. If you used Save As, reconnect to that shot before sending a point edit. Send **geometry** alone to retain the saved weights, poses and other channels. Verify the bend in the new copy. Keep point order and topology fixed on a rig.
+
+### Render motion finished in Operandi
+
+Select the intended camera and lights. If you select no camera, the bake includes all cameras. The same rule applies to lights. Stop playback and resolve pending key edits across the document first. Mesh parents get caches too. Point count, ordered faces and polygon types must stay fixed throughout. A cache is limited to 256 MiB per mesh. Shorten the frame range for larger objects.
+
+**For a Mac batch render, choose Frame copies.** Pick a new filename such as `Take.lws` in a fresh folder. Review the number of pairs and total size. With a frame range of 3 to 7 the kit writes `Take-0003.lws` through `Take-0007.lws` with matching numbered objects. Load each scene at its numbered frame. Layout may extend the preview range by one frame. The render range is a single frame. Render only that frame, as the shot still carries the original motion keys. This route needs no plug-in. It holds deformation fixed within each frame. Maps and material settings come from the first frame. Verify normals and shading. There is no subframe deformation blur. Limit each batch to 1,000 frames and 256 MiB of output. Use shorter ranges for larger models.
+
+**For a single scene with separate caches, choose Baked motion.** Use Frame copies on Mac. In a generated test with MD Reader, Mac ScreamerNet 2025.0.5 crashed after writing all three matching frames. Layout also crashed when quitting that test session. Windows ScreamerNet 2025.0.5 rendered the same three frames and exited cleanly. Keep the original package and save any reader setup in a separate shot.
+
+The shot carries item motion. To apply the changing shape, use the companion JSON to match each MDD to its Layout item and layer. In **Object Properties → Primitive → Geometry**, add **MD Reader** and choose the matching file. Set **Apply Cache To** to **Object Space**, **Match-By** to **Point Order**, **Vertex Cache Units** to **1 Meter**, **Up Vector** to **Y-up**, **Frame Offset** to **0**, **Replay Speed** to **100%** and **End Behavior** to **Stop**. Check the first, middle and last frame before rendering. The initial reader setting can be World Space, which places a parented object incorrectly.
+
 ## Update models in a saved Layout shot
 
 Suppose a character and a hat have separate links. Attach both to the same saved shot with **Reconnect Selected Link**. When you send a new character, the hat link in that Operandi document follows the new shot. Sending the hat later keeps the revised character. You can also send both together.
@@ -42,6 +79,10 @@ Suppose a character and a hat have separate links. Attach both to the same saved
 | Moved points with the same faces | **Send to New Revision** with `geometry`. Enter a comma-separated list to also send other compatible channels. Resolve conflicts one object at a time. |
 | Assigned existing faces to different surfaces | **Send Surface Assignments**. Only the face assignments change. Point moves and shader edits remain pending. |
 | Added or removed geometry on a simple prop, split faces or changed polygon type | **Send Model Changes**. Check the point and face counts. This sends geometry on all selected links, including assignments and the UVs needed by rebuilt layers. |
+
+**Check Changes** names maps that differ, including a UV, weight or morph map present in only one file. It also flags color, custom normal and part records that differ. These records stay with the Layout model. Re-encoding a color or normal map can cause a warning even if its appearance is unchanged. Edge creases stay in Operandi, so check the silhouette in Layout.
+
+When the exporter would replace a procedural texture with a flat value or drop a shader input, the kit blocks sending materials and reports the reason. You can still send geometry alone and keep both versions of the shader for review.
 
 The last two buttons ignore the Channels field. Both use the existing Layout surface names and keep the Layout shaders, textures and clip table. Keep at least one face assigned to every previously used surface and use the same set of names. Geometry ownership also covers face assignments.
 
@@ -60,10 +101,10 @@ For a supported LWSC 8 skeleton, select original joints to transfer forward kine
 ## Review Shot Changes…
 
 1. Open a Layout 2025 LWSC 8 scene with **File > Open…**. Keep the original, its objects and all later copies. Save the native document to retain channel history. You can reopen it before continuing.
-2. In Layout, save shot edits to a separate copy beside the original, keeping object references intact. In Operandi, leave Setup, apply or discard pending edits and select one original item. In **Review Shot Changes…**, choose the latest **Saved Shot** and click **Check Shot Changes**. You can use the original shot for a first send.
-3. Read the owner, revision and change for each group. Enter the groups to send in **From Operandi** and the groups to receive in **From Layout**. Separate names with commas. Choose each group once. Leave a group out to defer it.
+2. In Layout, save shot edits to a separate copy beside the original, keeping object references intact. In Operandi, leave Setup, apply or discard pending edits and select one original item. In **Review Shot Changes…**, choose the latest **Saved Shot** and click **Check Shot Changes**. Sending from this panel is paused. For modeling revisions use **Transfer Changes…**.
+3. Read the owner, revision and change for each group. Leave **From Operandi** empty and enter the groups to receive in **From Layout**. Separate names with commas. Choose each group once. Leave a group out to defer it.
 4. Click **Apply Selected**. If both sides edited a group, or a non-owner edited it, put its name under the version to keep and click **Resolve Conflicts and Apply** instead. A choice applies once. Each check clears earlier choices. Repeat the check after a failed attempt.
-5. Save your native document. A send writes any changed shot to a fresh `-op-` sibling. Open it separately in Layout and choose it for the next comparison. A receive updates the selected original in Operandi. Undo restores the previous native channels, owners and revisions together. All shot files stay on disk.
+5. Save your native document. A receive updates the selected original in Operandi. Undo restores the previous native channels, owners and revisions together. All shot files stay on disk.
 
 | Group | Controls |
 | --- | --- |
@@ -71,11 +112,11 @@ For a supported LWSC 8 skeleton, select original joints to transfer forward kine
 | `rig` | FK setup position and direction, static FK pose and object morph setup strength |
 | `animation` | Existing keyed transform and FK curves, object morph amount keys and supported Morph Mixer keys |
 
-To set ownership, check the shot, then enter the group names in **Channels to Assign**. Choose **Set Operandi as Owner**, **Set Layout as Owner** or **Allow Either App**. The change is undoable and leaves pending edits for another check. With an older native document that lacks these baselines, first check the unchanged original and assign an owner or send a supported edit.
+To set ownership, check the shot, then enter the group names in **Channels to Assign**. Choose **Set Operandi as Owner**, **Set Layout as Owner** or **Allow Either App**. The change is undoable and leaves pending edits for another check. With an older native document that lacks these baselines, first check the unchanged original and assign an owner.
 
 Keep hierarchy, controllers, plug-in data, object files, frame rate and track assignments intact. Use **Save Scene Copy…** for supported new tracks, then reopen the result. For a keyed position keep its pivot fixed. Driven joint controls stay in Layout. Rig transfers require the original mesh, maps and deformers. Some source changes, including unsupported tangents or unrelated opaque records, require opening a fresh shot. This review is separate from the five object channels and from **Sync Checkpoint…**.
 
-Typed commands use the same checks. Run `lwo_link.link action:shotCheck shot:{C:/Shots/Take.lws}` before `lwo_link.link action:shotApply shot:{C:/Shots/Take.lws} send:transforms receive:animation`. Use `shotResolve` for a reviewed conflict. Ownership actions are `shotOwnOperandi`, `shotOwnLayout` and `shotShare`, with the same `shot` and a `channels` list.
+Typed commands use the same checks. Run `lwo_link.link action:shotCheck shot:{C:/Shots/Take.lws}` before `lwo_link.link action:shotApply shot:{C:/Shots/Take.lws} receive:animation`. Use `shotResolve` for a reviewed conflict. Ownership actions are `shotOwnOperandi`, `shotOwnLayout` and `shotShare`, with the same `shot` and a `channels` list.
 
 ## Import Sampled Rig…
 

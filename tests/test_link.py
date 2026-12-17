@@ -92,6 +92,9 @@ class Host(object):
         self.selected = []
         self.next = 1
 
+    def scene_snapshot(self, matrices):
+        return {"meshes": self.items(), "scatters": []}
+
     def add(self, mesh):
         id = self.next
         self.next += 1

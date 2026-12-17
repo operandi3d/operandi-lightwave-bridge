@@ -13,6 +13,24 @@ from .lwo3 import INVALID, LinkError, form, read
 LWO3 = b"LWO3"
 
 
+def verify_sources(host, ids):
+    """item.list reports instances and instancers as meshes. Inspect the
+    evaluated scene without requesting point buffers or copy matrices."""
+    snapshot = host.scene_snapshot(matrices="none")
+    sources = set(ids)
+    for mesh in snapshot["meshes"]:
+        if mesh["id"] in sources and mesh.get("instance_of") is not None:
+            raise LinkError(f"{mesh['name']} is an instance. Select its source or make it a real mesh")
+    copies = sum(entry["count"] for entry in snapshot["scatters"]
+                 if entry["replicator"] in sources)
+    if copies:
+        raise LinkError(f"The selection includes {copies:,} instanced copies. "
+                        "Choose the source meshes or convert copies to ordinary meshes")
+    if sources.difference(mesh["id"] for mesh in snapshot["meshes"]):
+        raise LinkError("An exported mesh is missing from the evaluated scene. "
+                        "Check empty instancers and the mesh parents")
+
+
 def _body(data):
     data = bytes(data)
     if data[:4] != b"FORM" or data[8:12] != LWO3:

@@ -14,7 +14,7 @@ import os
 import shutil
 import tempfile
 
-from . import files, layers, lwo3, materials, shot
+from . import files, layers, lwo3, materials, shading, shot
 from .lwo3 import LinkError
 
 TAG = "LWO.LINK.v2"
@@ -198,6 +198,7 @@ def export(host, link):
     for id in link.ids:
         if kinds.get(id) != "mesh":
             raise LinkError("Linked mesh %s is missing or not a mesh" % id)
+    layers.verify_sources(host, link.ids)
     folder = tempfile.mkdtemp(prefix="lwo-link-")
     try:
         path = os.path.join(folder, "link.lwo")
@@ -236,7 +237,7 @@ def check_images(host, path, merged):
 def inspect_local(host, link, data):
     """The Operandi side's fingerprints. A material edit with no LWO3 form
     still blocks an incoming material update: it shows as a local change."""
-    local = lwo3.inspect(data)
+    local = dict(data.hashes) if isinstance(data, lwo3.Object) else lwo3.inspect(data)
     native = materials.fingerprint(host, materials.used_tags(host, link.ids))
     native_only = (link.native_materials != native
                    and local.get("materials") == link.local.get("materials"))
@@ -316,6 +317,7 @@ def start(host, action, file, shot_path, batch):
         raise LinkError("Already linked. Detach first")
     link = Link(ids=ids, object=object, pivots=pivots or [bytes(12).hex()] * len(ids))
     data, notes = export(host, link)
+    notes = list(notes) + shading.crease_notes(host, ids)
     link.native_materials = materials.fingerprint(host, materials.used_tags(host, ids))
     link.local = lwo3.inspect(data)
     if raw is None:
@@ -485,8 +487,10 @@ def transfer(host, link, action, changed, batch, raw, path, here, stage_object=s
     if action == "send" and material_edit and native_only:
         raise LinkError("Local shader edits have no LWO3 representation. "
                         "Send other channels separately")
-    if action == "send" and material_edit and materials.approximate(notes):
-        raise LinkError("Cannot safely replace a linked network with an approximate conversion")
+    if action == "send" and material_edit:
+        losses = shading.material_losses(notes)
+        if losses:
+            raise LinkError("Layout materials kept. Send other channels separately. " + " ".join(losses))
     if action == "send":
         merged = lwo3.merge(raw, data, changed)
         if material_edit:

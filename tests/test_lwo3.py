@@ -3,6 +3,7 @@
 Run from the repository root: python3 -B -m unittest discover -s tests
 """
 import os
+from pathlib import Path
 import struct
 import sys
 import tempfile
@@ -114,14 +115,14 @@ class ShotTests(unittest.TestCase):
         self.assertEqual(shot.targets(data, self.obj, self.dir), ["10000000:1"])
         new = os.path.join(self.dir, "Thing-op-1.lwo")
         out = shot.stage(data, self.obj, new, self.dir)
-        self.assertIn(b"10000000 " + new.encode(), out)
+        self.assertIn(b"10000000 " + Path(new).as_posix().encode(), out)
         self.assertIn(b"Elsewhere.lwo", out)
 
     def test_quoted_path(self):
         data = self.scene(b'"' + self.obj.encode() + b'"')
         new = os.path.join(self.dir, "Thing-op-2.lwo")
         out = shot.stage(data, self.obj, new, self.dir)
-        self.assertIn(b'"' + new.encode() + b'"', out)
+        self.assertIn(b'"' + Path(new).as_posix().encode() + b'"', out)
 
     def test_refuses_unrelated_scene(self):
         with self.assertRaises(lwo3.LinkError):

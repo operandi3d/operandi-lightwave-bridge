@@ -1,18 +1,20 @@
 # Operandi LightWave Bridge
 
-Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds ten panels in Operandi. Three companion scripts in Layout create checkpoints, report changes and sample joint motion.
+Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds eleven panels in Operandi. Three companion scripts in Layout create checkpoints, report changes and sample joint motion.
 
-**Development preview.** The kit needs an Operandi build with LightWave file support and kit Python's `file_meshes` and chosen-item export. The file readers and writers, scene evaluation, MDD playback and `operandi.lwFile` live in Operandi; the link itself is this kit's Python.
+**Development preview.** The kit needs an Operandi build with LightWave file support and the [kit Python APIs](https://github.com/operandi3d/operandi/pull/1583), LWSC 8 scene export and object-space MDD export. The link, shot revisions and skeleton transfer live in the kit.
 
 ## Get started
 
-In Operandi, run `operandi.kit.openFolder` to locate the Kits folder. Copy [kits/lwo_link](kits/lwo_link) there as a folder, keeping `kit.toml` directly inside `lwo_link`. Restart Operandi and turn on **LWO Link** under **System → Kits**.
+For a packaged preview, choose **System → Install Kit…** and open the `.opkit`. Restart Operandi after updating a previous install. For a source install, run `operandi.kit.openFolder` to locate the Kits folder. Copy [kits/lwo_link](kits/lwo_link) there as a folder, keeping `kit.toml` directly inside `lwo_link`. Restart Operandi and turn on **LWO Link** under **System → Kits**.
 
 ### Start with a model in Operandi
 
-1. Select the meshes for one object and choose **Kits → LWO Link → Create Link…**. Write a new LWO3 file. Repeat for any independently linked objects.
-2. Load the objects in Layout, position them and save the shot. In Operandi select each link in turn and use **Import or Reconnect… → Reconnect Selected Link** with that object and the same saved shot. Save your Operandi document.
-3. As you model, save any changes in Layout first. In Operandi select the linked meshes and use **Transfer Changes… → Check Changes**. Check the shot path, then [send the models together](kits/lwo_link/README.md#update-models-in-a-saved-layout-shot). Open the resulting shot separately in Layout.
+1. Select your meshes and any cameras or lights you want. Choose **Kits → LWO Link → New Layout Scene…**. Pick a new `.lws` and choose **Linked base model**. [Check the other modes](kits/lwo_link/README.md#new-layout-scene) for a frozen shape, an editable skeleton or motion finished in Operandi. For a Mac batch render, use **Frame copies** to avoid the [MD Reader exit crash](kits/lwo_link/README.md#render-motion-finished-in-operandi).
+2. Click **Check New Scene**. Review the layers, placement parents, conversion notes and output paths, then **Write New Scene**. Save the Operandi document. Open the new shot in Layout.
+3. After editing in Layout, save the shot and any changed objects. After Save As, use **Import or Reconnect… → Reconnect Selected Link** with the new shot. In Operandi select just the linked meshes. Use **Transfer Changes… → Check Changes** and [send the model edits](kits/lwo_link/README.md#update-models-in-a-saved-layout-shot). Open the resulting shot separately in Layout.
+
+For several independent object files, use **Create Link…** once per object. Load and place them in Layout, save one shot and reconnect each link to that shot.
 
 ### Start with an existing Layout shot
 
@@ -35,7 +37,7 @@ From the repository root, run the following with Python 3. The tests use a simul
 python3 -B -m unittest discover -s tests
 ```
 
-Set `OPERANDI_MCP` to the absolute path of a Python-enabled `operandi-mcp` with the kit hooks to include the headless editor test. It checks model updates, surface assignments, failure recovery, undo, redo and reopening a native scene. Python 3.11 or later also runs the panel manifest test.
+Set `OPERANDI_MCP` to the absolute path of a Python-enabled `operandi-mcp` with the kit hooks and LWSC 8 and MDD export to include the native tests. They check model revisions, parented placement, rest weights and posed geometry, cached deformation, pending edits, failure recovery, undo, redo and reopening native scenes. Python 3.11 or later also runs the panel manifest test.
 
 ## License
 
