@@ -8,7 +8,7 @@ Materials: receiving updates the settings of the matching Shader Tree layers and
 
 - **Create Link…** writes selected meshes into a new LWO3 file. Choose a new filename. Load it into a shot and save that shot if you want to link the scene too.
 - **Import or Reconnect…** opens an existing object and an optional matching shot. **Import and Link** adds layers. **Reconnect Selected Link** associates a selected link with a matching copy or attaches the shot. To start from Layout 2025, see [Operandi Checkpoint](layout/README.md).
-- **Transfer Changes…** uses the link on the selected mesh. **Check Changes** reports differences. Enter one or more channel names separated by commas, such as `geometry,uv`. The other names are `weights`, `morphs` and `materials`. Send creates a new revision. Open the new shot or object separately. Receive reads the linked object from disk, so save changes there first.
+- **Transfer Changes…** can [send several linked objects together](#update-models-in-a-saved-layout-shot). **Check Changes** reports differences for the selection. Enter one or more channel names separated by commas, such as `geometry,uv`. The other names are `weights`, `morphs` and `materials`. Send creates a new revision. Open the new shot or object separately. Receive reads one linked object from disk, so save changes there first.
 - **Sync Checkpoint…** pairs the selected link with one [Layout observation](layout/README.md#observe-one-checkpoint). Pair the saved originals first. Check for a newly shared copy, choose a source for each channel and apply the reviewed changes in one undo step.
 - **Channel Owners…** shows the selected link's revisions and lets you [assign editing responsibility](#assign-channel-owners) for individual channels.
 - **Review Shot Changes…** compares [one original shot item](#review-shot-changes) with a saved Layout revision and lets you choose which edits to keep.
@@ -21,9 +21,33 @@ Both material actions leave the link and the scene untouched. The source action 
 
 **Bake Current Material** runs on a snapshot and shows a progress window. **Cancel** or **Esc** stops it before publication. Typed and scripted `operandi.lwFile action:bake` calls wait for the result unless you specify `background:true`.
 
-For further checkpoints from the current object and shot, choose both new files and press **Use New Checkpoint**. The link checks the pair and retains the channel differences for review. Use **Receive Changes** to apply them.
+For further checkpoints from the current object and shot, choose both new files and press **Use New Checkpoint**. The link checks the pair and retains the channel differences for review. Other links to this shot follow the checked copy, keeping their own pending changes. Use **Receive Changes** to apply the selected object's edits.
+
+Use the modeling pose for links. If a pose or Mesh Stack changes the exported points or faces, the kit stops the transfer so a visible deformation cannot replace your base mesh or hide a pending edit.
 
 Save the native scene to keep the link. Each transfer covers the linked object, including its other layers. Review both copies before using **Resolve Conflicts**. Its buttons explicitly replace changes on the receiving side for the listed channels. That choice applies to one transfer. Changes to topology or incompatible dependencies can still block a transfer. **Detach Selected Link** leaves files on disk.
+
+## Update models in a saved Layout shot
+
+Suppose a character and a hat have separate links. Attach both to the same saved shot with **Reconnect Selected Link**. When you send a new character, the hat link in that Operandi document follows the new shot. Sending the hat later keeps the revised character. You can also send both together.
+
+1. **Save the shot and any edited objects in Layout.** Changes still in memory in Layout cannot reach the copy. Stop Sync if any link in the shot is paired. After Save As, select one linked object and use **Reconnect Selected Link** with the new shot. The other links in that document follow it if their object paths, item IDs and layer numbers still match. A missing or changed reference stops the switch for everyone.
+2. Select an original linked mesh from each object to send. Each link covers all its layers. Open **Transfer Changes…** and click **Check Changes**. Read the source shot path, object paths, Layout item IDs and layer numbers, and the pending changes. Objects marked **Keep** will follow the new shot with their edits still pending.
+3. Choose the action below. A group send or model update needs a fresh check. If you change the selection, models or saved files, check again. **Cancel Model Check** discards the review.
+4. Open the reported new `.lws` separately in Layout. Compare a rest frame and an animated frame. Check the surface assignments, UV seams, lights, camera and any rigged items before continuing in that copy.
+5. Save the Operandi document. One Undo restores the previous links together and Redo advances them again. Both versions of the shot and the objects stay on disk. Keep the earlier files, as unchanged models can still use them.
+
+| What changed in Operandi | Which button to use |
+| --- | --- |
+| Moved points with the same faces | **Send to New Revision** with `geometry`. Enter a comma-separated list to also send other compatible channels. Resolve conflicts one object at a time. |
+| Assigned existing faces to different surfaces | **Send Surface Assignments**. Only the face assignments change. Point moves and shader edits remain pending. |
+| Added or removed geometry on a simple prop, split faces or changed polygon type | **Send Model Changes**. Check the point and face counts. This sends geometry on all selected links, including assignments and the UVs needed by rebuilt layers. |
+
+The last two buttons ignore the Channels field. Both use the existing Layout surface names and keep the Layout shaders, textures and clip table. Keep at least one face assigned to every previously used surface and use the same set of names. Geometry ownership also covers face assignments.
+
+Changing point counts or faces requires the saved shot, the same layers and pivots, and matching UV map names. Use a plain mesh in its modeling pose. A rebuilt layer with weights, morphs, custom normals, colors, part tags or other data tied to the original mesh can block the send. The kit checks uses of the layer for bones, morph targets, caches and unsupported mesh plug-ins. A conflict or failed check stops the whole send. Keep the existing link and resolve the reported issue before trying again.
+
+Each edited object gets a new `-op-` copy. The new shot keeps the original records, changing the paths of every matching top-level load of those objects. The currently open Layout scene stays as it was. A point edit on an existing rig still needs a pose check because the same weights and morph offsets may look different on the new shape.
 
 ## Save Scene Copy…
 
@@ -77,7 +101,7 @@ Owner changes affect all layers of the selected link and are undoable. They neve
 2. Follow [Observe one checkpoint](layout/README.md#observe-one-checkpoint). In **Sync Checkpoint…**, choose the new `.lwobs` file beside the saved shot and click **Pair Selected Link**. Each new pairing clears the previous channel choices. Only one observation can be paired at a time.
 3. Keep **Sync Checkpoint…** open on the paired tab with the linked mesh selected. After you share the checkpoint from Layout, a notice appears here. While waiting, the visible panel checks only the small observation records, at most once per second. Click **Check for Updates** to validate the original files and both copies and see which channels changed on each side. You can click it without waiting for the notice. Repeat this check after any edits.
 4. Name only the channels you want to transfer. For example, put `uv` in **From Operandi** and `materials` in **From Layout**. Leave the unused side empty. Click **Apply Selected**. For a conflict, put that channel only under the version to keep, then use **Resolve Conflicts and Apply**. The choice applies once. Unselected changes remain pending in **Transfer Changes…**.
-5. Save the native scene under a new name. Receiving links to the fresh checkpoint. Sending any channel creates a further object and shot with matching `-op-` names. Open the reported shot separately in Layout to inspect the result. Keep the original and all companion files together.
+5. Save the native scene under a new name. Receiving links to the fresh checkpoint. Other links to the same shot follow the revision. Sending any channel creates a further object and shot with matching `-op-` names. Open the reported shot separately in Layout to inspect the result. Keep the original and all companion files together.
 
 **Undo Paired Transfer** restores the exact previous native scene and link while that transfer is still the latest unchanged history step. Ordinary Undo and Redo remain available. No undo removes published copies or changes the open Layout scene. **Stop Sync** releases the observation and its special undo receipt.
 

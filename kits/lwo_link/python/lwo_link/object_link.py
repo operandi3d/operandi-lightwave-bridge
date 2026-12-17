@@ -110,16 +110,19 @@ class Link(object):
             self.channel_state[key]["revision"] += 1
         self.revision += 1
 
-    def status(self, local, remote):
+    def summary(self, local, remote):
         words = {"both": "conflict",
                  "nonOwner:operandi": "conflict, Layout owns this channel",
                  "nonOwner:layout": "conflict, Operandi owns this channel",
                  "edited:operandi": "Operandi", "edited:layout": "Layout"}
         detail = ["%s (%s)" % (k, words[self.change(k, local, remote)])
                   for k in CHANNELS if self.change(k, local, remote) != "clean"]
+        return ", ".join(detail) or "up to date"
+
+    def status(self, local, remote):
         where = self.object + (" + " + self.shot if self.shot else "")
         return "Revision %d. %s — %s. Transforms, rig and animation stay in the shot." % (
-            self.revision, where, ", ".join(detail) or "up to date")
+            self.revision, where, self.summary(local, remote))
 
     def owner_summary(self):
         lines = ["Revision %d. %s" % (self.revision, self.object)]
@@ -159,11 +162,11 @@ def save(host, link):
         host.set_tag(id, TAG, value)
 
 
-def commit(host, link, batch):
-    """Publish the new files first, then write the record: a failed
-    publish leaves the record pointing at files that exist."""
-    batch.publish()
-    save(host, link)
+def commit(host, link, batch, following=()):
+    from . import revisions
+    for other in following:
+        other.shot = link.shot
+    revisions.publish(host, batch, [link, *following])
 
 
 def detach(host):
@@ -199,6 +202,7 @@ def export(host, link):
     try:
         path = os.path.join(folder, "link.lwo")
         notes = host.export_file(path, format="lwo3", items=link.ids, local=True) or []
+        layers.verify_base(host, link.ids, path)
         with open(path, "rb") as f:
             data = f.read()
     finally:
@@ -206,7 +210,7 @@ def export(host, link):
     data = layers.place(data, [bytes.fromhex(p) for p in link.pivots])
     expected = sum(len(host.mesh_get(id)["polygons"]) for id in link.ids)
     if layers.polygon_count(data) != expected:
-        raise LinkError("Cannot link a mesh with omitted polygons")
+        raise LinkError("Exported face count differs from the base mesh. Check the Mesh Stack and unsupported polygons")
     return data, notes
 
 
@@ -346,9 +350,10 @@ def _import_layers(host, path, count):
     return ids
 
 
-def attach(link, path, batch):
+def attach(link, path, batch, data=None):
     path = files.checked(path, "lws")
-    data = batch.read(path)
+    if data is None:
+        data = batch.read(path)
     found = shot.targets(data, link.object, os.path.dirname(path))
     if link.targets and link.targets != found:
         raise LinkError("Layout item IDs, instances or layer references changed")
@@ -416,7 +421,12 @@ def changes(link, action, channels, replace, local, remote):
 
 
 def update(host, action, file, shot_path, channels, replace, batch):
+    from . import revisions, sync
     link = selected_link(host)
+    if sync.paired_with([link]):
+        raise LinkError("Stop Sync before changing a paired link")
+    if action == "receive" and shot_path and link.shot and not shot.same_file(link.shot, shot_path):
+        raise LinkError("Reconnect the linked shot before receiving from a different shot")
     files.checked(link.object, "lwo")
     path = files.checked(file, "lwo") if file else link.object
     if path != link.object and action not in ("reconnect", "checkpoint"):
@@ -424,15 +434,24 @@ def update(host, action, file, shot_path, channels, replace, batch):
     raw = batch.read(path)
     remote = lwo3.inspect(raw)
     if action == "reconnect":
-        if remote != link.remote:
-            raise LinkError("Reconnect needs a copy matching the last linked revision")
+        # Saving the shot under a new name can keep the very same object
+        # with unreceived Layout edits. Moving to a different file must
+        # never make those edits disappear from the pending list.
+        if not shot.same_file(link.object, path):
+            if remote != link.remote:
+                raise LinkError("Reconnect needs a copy matching the last linked revision")
+            if os.path.exists(link.object) and lwo3.inspect(batch.read(link.object)) != link.remote:
+                raise LinkError("The original object has pending Layout edits. Receive them first")
+        elif remote["topology"] != link.remote["topology"]:
+            raise LinkError("Layout changed topology or surface assignments")
         if link.shot and not shot_path:
             raise LinkError("Choose the matching shot too")
         link.object = path
         if shot_path:
             attach(link, shot_path, batch)
-        commit(host, link, batch)
-        return "Reconnected %s" % link.object
+        following = revisions.followers(host, link, batch)
+        commit(host, link, batch, following)
+        return "Reconnected %s. %d other link(s) followed the shot." % (link.object, len(following))
     data, notes = export(host, link)
     local, native_only = inspect_local(host, link, data)
     if local.get("topology") != link.local.get("topology") or \
@@ -440,12 +459,10 @@ def update(host, action, file, shot_path, channels, replace, batch):
         raise LinkError("Topology, point order or layer identity changed. Create a separate link")
     if action == "checkpoint":
         checkpoint(link, path, shot_path, batch)
-        commit(host, link, batch)
+        commit(host, link, batch, revisions.followers(host, link, batch))
         return "Checkpoint linked. " + link.status(local, remote)
     if shot_path or link.shot:
         attach(link, shot_path or link.shot, batch)
-    if action == "status":
-        return link.status(local, remote)
     changed = changes(link, action, channels, replace, local, remote)
     if not changed:
         if shot_path:
@@ -458,7 +475,7 @@ def update(host, action, file, shot_path, channels, replace, batch):
                             link.status(after_local, after_remote), summary)
 
 
-def transfer(host, link, action, changed, batch, raw, path, here):
+def transfer(host, link, action, changed, batch, raw, path, here, stage_object=stage):
     """Moves the changed channels one way and advances the link; nothing
     is published or saved yet. `here` is (export, its notes, its
     fingerprints, native-only material edit). Gives (note, local, remote)."""
@@ -475,7 +492,7 @@ def transfer(host, link, action, changed, batch, raw, path, here):
         if material_edit:
             check_images(host, path, merged)
         after_local, after_remote = local, lwo3.inspect(merged)
-        stage(link, merged, batch)
+        stage_object(link, merged, batch)
     else:
         # Materials come in through Operandi's own material layers.
         lwo3.merge(data, raw, [c for c in changed if c != "materials"])
@@ -512,15 +529,27 @@ def owners(host, action, channels):
     return link.owner_summary()
 
 
-ACTIONS = ("create", "import", "reconnect", "checkpoint", "status", "send",
+ACTIONS = ("create", "import", "reconnect", "checkpoint", "status", "send", "sendModel",
+           "sendAssignments", "cancelModel",
            "receive", "detach", "owners", "ownOperandi", "ownLayout", "shareOwnership")
 
 
 def run(host, action, file="", shot_path="", channels="geometry", replace=False):
     """One LWO Link action. Returns the message for the panel's status
     line; raises LinkError, with nothing changed, when it refuses."""
+    from . import revisions, sync
+    if action == "cancelModel":
+        revisions.cancel()
+        return "Model check discarded. No files changed."
+    if action in ("send", "sendModel", "sendAssignments", "status"):
+        return files.all_or_nothing(host, lambda: revisions.run(
+            host, action, file, shot_path, channel_list(channels), replace))
+    revisions.cancel()
     if action not in ACTIONS:
         raise LinkError("Unknown LWO Link action")
+    if action in ("detach", "ownOperandi", "ownLayout", "shareOwnership"):
+        if sync.paired_selection(host):
+            raise LinkError("Stop Sync before changing a paired link")
     if action == "detach":
         return detach(host)
     if action in ("owners", "ownOperandi", "ownLayout", "shareOwnership"):

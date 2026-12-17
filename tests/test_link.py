@@ -7,6 +7,7 @@ end to end on real files.
 
 Run from the repository root: python3 -B -m unittest discover -s tests
 """
+import contextlib
 import json
 import math
 import os
@@ -129,6 +130,9 @@ class Host(object):
         with open(path, "wb") as f:
             f.write(write_lwo3([self.meshes[i] for i in items]))
         return []
+
+    def undo_group(self, name):
+        return contextlib.nullcontext()
 
     def history(self):
         return {"mark": 0, "undo": [], "redo": []}
