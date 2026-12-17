@@ -20,7 +20,7 @@ def _body(data):
     return read(data[12:])
 
 
-def _chunk(id, body):
+def chunk(id, body):
     out = id + struct.pack(">I", len(body)) + body
     return out + (b"\0" if len(body) % 2 else b"")
 
@@ -77,11 +77,30 @@ def place(data, layer_pivots):
             if any(struct.unpack(">3f", c.data[4:16])):
                 raise LinkError(INVALID)
             pivot = struct.unpack(">3f", layer_pivots[layer])
-            body += _chunk(c.id, c.data[:4] + layer_pivots[layer] + c.data[16:])
+            body += chunk(c.id, c.data[:4] + layer_pivots[layer] + c.data[16:])
         elif c.id in (b"PNTS", b"BBOX") and layer >= 0:
             if len(c.data) % 12:
                 raise LinkError(INVALID)
-            body += _chunk(c.id, _shift(c.data, pivot))
+            body += chunk(c.id, _shift(c.data, pivot))
         else:
             body += c.raw
     return form(LWO3, bytes(body))
+
+
+def verify_base(host, ids, path):
+    """The exporter reads evaluated meshes. A topology send needs the
+    actual modeled points and faces, never an inadvertently posed mesh.
+    Check in item space before restoring the original file pivots."""
+    meshes = host.file_meshes(path)["meshes"]
+    if len(meshes) != len(ids):
+        raise LinkError("The exported layers do not match the selected meshes")
+    for item, mesh in zip(ids, meshes):
+        base = host.mesh_get(item)
+        # LWO point coordinates are single precision and polygon groups
+        # may be reordered by type. The point numbering must remain exact.
+        if (len(base["points"]) != len(mesh["points"])
+                or any(struct.unpack(">3f", struct.pack(">3f", *a)) != tuple(b)
+                       for a, b in zip(base["points"], mesh["points"]))
+                or sorted(map(tuple, base["polygons"])) != sorted(map(tuple, mesh["polygons"]))):
+            raise LinkError("The exported shape differs from the base mesh. "
+                            "Check the pose and Mesh Stack before updating this model")

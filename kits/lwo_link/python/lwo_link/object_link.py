@@ -110,16 +110,19 @@ class Link(object):
             self.channel_state[key]["revision"] += 1
         self.revision += 1
 
-    def status(self, local, remote):
+    def summary(self, local, remote):
         words = {"both": "conflict",
                  "nonOwner:operandi": "conflict, Layout owns this channel",
                  "nonOwner:layout": "conflict, Operandi owns this channel",
                  "edited:operandi": "Operandi", "edited:layout": "Layout"}
         detail = ["%s (%s)" % (k, words[self.change(k, local, remote)])
                   for k in CHANNELS if self.change(k, local, remote) != "clean"]
+        return ", ".join(detail) or "up to date"
+
+    def status(self, local, remote):
         where = self.object + (" + " + self.shot if self.shot else "")
         return "Revision %d. %s — %s. Transforms, rig and animation stay in the shot." % (
-            self.revision, where, ", ".join(detail) or "up to date")
+            self.revision, where, self.summary(local, remote))
 
     def owner_summary(self):
         lines = ["Revision %d. %s" % (self.revision, self.object)]
@@ -188,7 +191,7 @@ def detach(host):
 
 # -- the Operandi side as an LWO3 object ---------------------------------------
 
-def export(host, link):
+def export(host, link, verify_base=False):
     """The linked meshes as one LWO3 object, a layer per mesh in link
     order, each at its original pivot."""
     kinds = {i["id"]: i.get("kind") for i in host.items()}
@@ -199,6 +202,8 @@ def export(host, link):
     try:
         path = os.path.join(folder, "link.lwo")
         notes = host.export_file(path, format="lwo3", items=link.ids, local=True) or []
+        if verify_base:
+            layers.verify_base(host, link.ids, path)
         with open(path, "rb") as f:
             data = f.read()
     finally:
@@ -206,7 +211,7 @@ def export(host, link):
     data = layers.place(data, [bytes.fromhex(p) for p in link.pivots])
     expected = sum(len(host.mesh_get(id)["polygons"]) for id in link.ids)
     if layers.polygon_count(data) != expected:
-        raise LinkError("Cannot link a mesh with omitted polygons")
+        raise LinkError("Exported face count differs from the base mesh. Check the Mesh Stack and unsupported polygons")
     return data, notes
 
 
@@ -346,9 +351,10 @@ def _import_layers(host, path, count):
     return ids
 
 
-def attach(link, path, batch):
+def attach(link, path, batch, data=None):
     path = files.checked(path, "lws")
-    data = batch.read(path)
+    if data is None:
+        data = batch.read(path)
     found = shot.targets(data, link.object, os.path.dirname(path))
     if link.targets and link.targets != found:
         raise LinkError("Layout item IDs, instances or layer references changed")
@@ -444,8 +450,6 @@ def update(host, action, file, shot_path, channels, replace, batch):
         return "Checkpoint linked. " + link.status(local, remote)
     if shot_path or link.shot:
         attach(link, shot_path or link.shot, batch)
-    if action == "status":
-        return link.status(local, remote)
     changed = changes(link, action, channels, replace, local, remote)
     if not changed:
         if shot_path:
@@ -458,7 +462,7 @@ def update(host, action, file, shot_path, channels, replace, batch):
                             link.status(after_local, after_remote), summary)
 
 
-def transfer(host, link, action, changed, batch, raw, path, here):
+def transfer(host, link, action, changed, batch, raw, path, here, stage_object=stage):
     """Moves the changed channels one way and advances the link; nothing
     is published or saved yet. `here` is (export, its notes, its
     fingerprints, native-only material edit). Gives (note, local, remote)."""
@@ -475,7 +479,7 @@ def transfer(host, link, action, changed, batch, raw, path, here):
         if material_edit:
             check_images(host, path, merged)
         after_local, after_remote = local, lwo3.inspect(merged)
-        stage(link, merged, batch)
+        stage_object(link, merged, batch)
     else:
         # Materials come in through Operandi's own material layers.
         lwo3.merge(data, raw, [c for c in changed if c != "materials"])
@@ -512,13 +516,22 @@ def owners(host, action, channels):
     return link.owner_summary()
 
 
-ACTIONS = ("create", "import", "reconnect", "checkpoint", "status", "send",
+ACTIONS = ("create", "import", "reconnect", "checkpoint", "status", "send", "sendModel",
+           "sendAssignments", "cancelModel",
            "receive", "detach", "owners", "ownOperandi", "ownLayout", "shareOwnership")
 
 
 def run(host, action, file="", shot_path="", channels="geometry", replace=False):
     """One LWO Link action. Returns the message for the panel's status
     line; raises LinkError, with nothing changed, when it refuses."""
+    from . import revisions
+    if action == "cancelModel":
+        revisions.cancel()
+        return "Model check discarded. No files changed."
+    if action in ("send", "sendModel", "sendAssignments", "status"):
+        return files.all_or_nothing(host, lambda: revisions.run(
+            host, action, file, shot_path, channel_list(channels), replace))
+    revisions.cancel()
     if action not in ACTIONS:
         raise LinkError("Unknown LWO Link action")
     if action == "detach":

@@ -57,10 +57,13 @@ class Batch(object):
     def read(self, path):
         if not os.path.isfile(path) or os.path.islink(path):
             raise LinkError("Missing linked file %s" % path)
-        if os.path.getsize(path) > MAX_BYTES:
-            raise LinkError("%s is too large to link" % path)
-        with open(path, "rb") as f:
-            data = f.read()
+        try:
+            if os.path.getsize(path) > MAX_BYTES:
+                raise LinkError("%s is too large to link" % path)
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as error:
+            raise LinkError("Cannot read %s. %s" % (path, error)) from error
         self.watch(path, digest(data))
         return data
 
@@ -72,28 +75,51 @@ class Batch(object):
     def add(self, path, data):
         if os.path.lexists(path):
             raise LinkError("Choose a new file. %s exists" % path)
+        if any(name == path for name, _ in self.outputs):
+            raise LinkError("Two revisions would use the same file. Choose separate object names")
         self.outputs.append((path, bytes(data)))
 
-    def publish(self):
-        temps = []
+    def publish(self, commit=None):
+        temps, published = [], []
         try:
             for path, data in self.outputs:
                 tmp = os.path.join(os.path.dirname(path), ".link-" + unique())
                 with open(tmp, "xb") as f:
+                    temps.append(tmp)
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
-                temps.append(tmp)
             for path, expected in self.inputs.items():
+                if os.path.islink(path) or not os.path.isfile(path):
+                    raise LinkError("%s changed during transfer" % path)
                 with open(path, "rb") as f:
                     if digest(f.read()) != expected:
                         raise LinkError("%s changed during transfer" % path)
-            for (path, _), tmp in zip(self.outputs, temps):
+            for (path, data), tmp in zip(self.outputs, temps):
                 try:
                     os.link(tmp, path)
                 except OSError as e:
-                    raise LinkError("Cannot publish %s. %s. Earlier copies may remain" % (path, e))
+                    raise LinkError("Cannot publish %s. %s" % (path, e)) from e
+                published.append((path, tmp, data))
+            if commit:
+                commit()
             self.outputs = []
+        except Exception as error:
+            # The temporary hard link proves ownership. If another program
+            # has adopted or changed the new shot, keep its objects too.
+            for path, tmp, data in reversed(published):
+                try:
+                    if os.path.islink(path) or not os.path.samefile(tmp, path):
+                        break
+                    with open(path, "rb") as f:
+                        if f.read() != data:
+                            break
+                    os.remove(path)
+                except OSError:
+                    break
+            if isinstance(error, OSError):
+                raise LinkError("Cannot save a new revision. %s" % error) from error
+            raise
         finally:
             for tmp in temps:
                 try:

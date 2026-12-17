@@ -328,3 +328,9 @@ def run(host, action, file, send, receive):
     if action == "stop":
         return stop(host)
     raise LinkError("Unknown sync action '%s'" % action)
+
+
+def paired_with(records):
+    """Advancing a sibling shot must not silently invalidate a live pairing."""
+    return (_paired is not None and not _paired.closed
+            and any(r.token == _paired.peer["link"] for r in records))

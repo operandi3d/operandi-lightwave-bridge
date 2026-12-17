@@ -108,7 +108,7 @@ command = "lwo_link.link action:checkpoint"
 [[panel]]
 id = "transfer"
 label = "LWO Link"
-status = """Select a linked mesh. Separate channels with commas.
+status = """Select linked meshes in one saved shot. Check Changes first.
 geometry, uv, weights, morphs, materials"""
 
 [[panel.button]]
@@ -131,6 +131,22 @@ command = "lwo_link.link action:send replace:false"
 section = "Transfer"
 label = "Receive Changes"
 command = "lwo_link.link action:receive replace:false"
+
+# UIC-03, UIC-105, UIC-116. Rebuilding faces always needs a fresh check.
+[[panel.button]]
+section = "Model Updates"
+label = "Send Model Changes"
+command = "lwo_link.link action:sendModel channels:geometry"
+
+[[panel.button]]
+section = "Model Updates"
+label = "Send Surface Assignments"
+command = "lwo_link.link action:sendAssignments channels:geometry"
+
+[[panel.button]]
+section = "Model Updates"
+label = "Cancel Model Check"
+command = "lwo_link.link action:cancelModel channels:geometry"
 
 # An explicit action per transfer avoids leaving an override enabled.
 [[panel.button]]

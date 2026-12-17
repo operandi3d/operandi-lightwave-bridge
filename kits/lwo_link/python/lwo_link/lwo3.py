@@ -223,7 +223,8 @@ class Object(object):
         if len(outer) != 1 or outer[0].id != b"FORM" or not outer[0].data.startswith(b"LWO3"):
             raise LinkError(INVALID)
         self.chunks = read(outer[0].data[4:])
-        tags, layers, active = [], {}, None
+        self.tags, self.layers = [], {}
+        tags, layers, active = self.tags, self.layers, None
         positions, topology = bytearray(), bytearray()
         for i, c in enumerate(self.chunks):
             if c.id == b"TAGS":
