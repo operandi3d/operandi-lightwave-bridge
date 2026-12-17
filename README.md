@@ -1,6 +1,6 @@
 # Operandi LightWave Bridge
 
-Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds eleven panels in Operandi. Three companion scripts in Layout create checkpoints, report changes and sample joint motion.
+Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds eleven panels in Operandi. Layout companions update an open prop, create checkpoints, report changes and sample joint motion.
 
 **Development preview.** The kit needs an Operandi build with LightWave file support and the [kit Python APIs](https://github.com/operandi3d/operandi/pull/1583), LWSC 8 scene export and object-space MDD export. The link, shot revisions and skeleton transfer live in the kit.
 
@@ -12,9 +12,15 @@ For a packaged preview, choose **System → Install Kit…** and open the `.opki
 
 1. Select your meshes and any cameras or lights you want. Choose **Kits → LWO Link → New Layout Scene…**. Pick a new `.lws` and choose **Linked base model**. [Check the other modes](kits/lwo_link/README.md#new-layout-scene) for a frozen shape, an editable skeleton or motion finished in Operandi. For a Mac batch render, use **Frame copies** to avoid the [MD Reader exit crash](kits/lwo_link/README.md#render-motion-finished-in-operandi).
 2. Click **Check New Scene**. Review the layers, placement parents, conversion notes and output paths, then **Write New Scene**. Save the Operandi document. Open the new shot in Layout.
-3. After editing in Layout, save the shot and any changed objects. After Save As, use **Import or Reconnect… → Reconnect Selected Link** with the new shot. In Operandi select just the linked meshes. Use **Transfer Changes… → Check Changes** and [send the model edits](kits/lwo_link/README.md#update-models-in-a-saved-layout-shot). Open the resulting shot separately in Layout.
+3. For an [open prop on Mac](#try-update-layout-on-an-open-shot), follow the steps below. For a saved revision, save the Layout shot and any changed objects. After Save As, use **Import or Reconnect… → Reconnect Selected Link** with the new shot. In Operandi select just the linked meshes. Use **Transfer Changes… → Check Changes** and [send the model edits](kits/lwo_link/README.md#update-models-in-a-saved-layout-shot). Open the resulting shot separately in Layout.
 
 For several independent object files, use **Create Link…** once per object. Load and place them in Layout, save one shot and reconnect each link to that shot.
+
+### Try Update Layout on an open shot
+
+Live updates are an experimental preview for macOS with Layout 2025.0.5. Try it on disposable work copies. Use saved revisions on Windows.
+
+Start with a saved work copy and one linked prop. In Layout [register the companion](kits/lwo_link/layout/README.md#connect-an-open-prop) and run **Operandi Connect** for the prop. In Operandi select the matching mesh and click **Transfer Changes… → Check Connection**. Finish the modeling tool and click **Update Layout**. Use the [artist walkthrough](kits/lwo_link/README.md#update-one-prop-in-an-open-layout-shot) for supported edits, backups and recovery. Sending from **Review Shot Changes…** remains paused.
 
 ### Start with an existing Layout shot
 
@@ -22,12 +28,12 @@ For several independent object files, use **Create Link…** once per object. Lo
 2. Choose **Kits → LWO Link → Import or Reconnect** in Operandi. Select the new object and shot with the same checkpoint ID. Click **Import and Link**, then save the native scene.
 3. For a later revision, select the linked mesh, choose the new pair and click **Use New Checkpoint**. In **Transfer Changes**, check the differences and choose which channels to receive or send.
 
-Each send writes a new revision. Open it separately in Layout and keep the previous files until you have verified the result. Operandi Undo leaves the files on disk. Live observation prompts you to review changes before applying them.
+A saved revision opens separately in Layout. Keep the previous files until you have verified the result. Operandi Undo leaves published files on disk. Live observation prompts you to review changes before applying them.
 
 ## Guides
 
 - [Operandi panels and supported transfers](kits/lwo_link/README.md) covers geometry, UVs, weights, morphs, materials, scene copies, sampled rigs and conflict resolution.
-- [Layout companion setup](kits/lwo_link/layout/README.md) explains how to create checkpoints, observe a saved link and capture evaluated joints.
+- [Layout companion setup](kits/lwo_link/layout/README.md) explains how to connect an open prop, create checkpoints, observe a saved link and capture evaluated joints.
 
 ## Test the kit and companion scripts
 

@@ -1,4 +1,16 @@
-# Layout 2025 checkpoint
+# Layout 2025 companions
+
+## Connect an open prop
+
+**Experimental macOS preview for Layout 2025.0.5.** Test with disposable work copies. Use saved revisions on Windows.
+
+1. Keep the entire `layout` folder together and register `OperandiOpen.py` with **Add Plug-ins**. Open a saved work copy. Put the linked LWO3 and the LWSC 8 shot in the same local folder with simple ASCII paths. Stop any checkpoint observation and remove its scene Master before trying the update.
+2. Select one supported linked prop and run **Operandi Connect** from Generic plug-ins. It starts the **Operandi Open Shot** Master for this session. The Command Input equivalent is `Generic_OperandiConnect`. In Operandi, choose the matching native mesh and click **Check Connection** in **Transfer Changes… → Open Layout Shot**. Follow the [update and revert walkthrough](../README.md#update-one-prop-in-an-open-layout-shot).
+3. While updating, leave one item selected in Layout. Let the command finish before editing, rendering or opening another scene. Check the open shot and the reported verified copy before saving. Use **Operandi Disconnect** (`Generic_OperandiDisconnect`) when finished. Loading another shot or starting a render ends the connection.
+
+The companion saves a recovery pair beside the source before replacing the single linked prop. If Operandi reports an unconfirmed update, use **Check Last Update** before sending again. If recovery needs attention, open the reported `-before.lws` separately with its matching `-before.lwo` and verify the scene. Keep the original files and the verified copies until you have checked the result.
+
+## Create a checkpoint
 
 **Operandi Checkpoint** takes a snapshot of one selected disk object and the current scene. It leaves your open shot linked to its previous files. Use this when starting a link from Layout. Keep the original shot as your fallback.
 

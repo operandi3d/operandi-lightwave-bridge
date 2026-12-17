@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import new_scene, review, sampled, sync
+from . import new_scene, open_layout, review, sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -24,6 +24,7 @@ def start(kit):
 
 def stop():
     new_scene.cancel()
+    open_layout.cancel()
 
 
 def link(action="", file="", shot="", channels="geometry", replace="false", send="",
@@ -37,7 +38,9 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
-        if action in new_scene.ACTIONS:
+        if action in open_layout.ACTIONS:
+            message = open_layout.run(operandi, action)
+        elif action in new_scene.ACTIONS:
             message = new_scene.run(operandi, action, shot or "", mode)
         elif action == "sampledRig":
             message = sampled.run(operandi, shot or "", file or "")

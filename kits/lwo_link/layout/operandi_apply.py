@@ -1,0 +1,220 @@
+"""Single-use, single-layer prop updates on Layout's main thread."""
+from __future__ import absolute_import
+import os
+import re
+
+import operandi_live_mesh as mesh
+import operandi_shot_check as scenes
+import operandi_wire as wire
+
+
+def source(raw, ext):
+    name = (raw or "").replace("\\", "/")
+    if name.startswith(":"):
+        name = "/" + name[1:]
+    if (not os.path.isabs(name) or name.startswith("//")
+            or not re.match(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./ -]+\Z", name)
+            or any(p in (".", "..") for p in name.split("/"))
+            or not name.lower().endswith(ext) or os.path.islink(name) or not os.path.isfile(name)):
+        raise ValueError("Save a local " + ext + " file with a simple name before connecting")
+    return os.path.normpath(name)
+
+
+def selected(lw):
+    return ["%08x" % int(item) for item in lw.LWInterfaceInfo().selected_items()]
+
+
+def _target(lw, key):
+    info = lw.LWItemInfo()
+    obj = info.first(lw.LWI_OBJECT, None)
+    while obj:
+        if "%08x" % int(obj) == key:
+            return obj
+        obj = info.next(obj)
+    raise ValueError("The linked object is missing. Reconnect in Layout")
+
+
+def current(lw, key):
+    return source(lw.LWObjectInfo().filename(_target(lw, key)), ".lwo")
+
+
+def command(lw, action, argument=""):
+    line = action if not argument else action + " " + argument.replace("\\", "/")
+    if lw.command(str(line)) != 1:
+        raise ValueError("Layout refused " + action)
+
+
+def copy(lw, name, scene=False):
+    if os.path.lexists(name):
+        raise ValueError("A recovery file already exists. Reconnect before updating")
+    command(lw, "SaveSceneCopy" if scene else "SaveObjectCopy", name)
+    data = wire.read(name)
+    if os.name != "nt":
+        os.chmod(name, 0o600)
+    return data
+
+
+def discard(name, expected):
+    """Remove only a scratch copy created and verified by this transaction."""
+    if expected is None:
+        return
+    try:
+        if wire.read(name) == expected:
+            os.remove(name)
+    except (IOError, OSError, ValueError):
+        pass
+
+
+def select(lw, key):
+    command(lw, "SelectItem", key)
+    if selected(lw) != [key]:
+        raise ValueError("Could not select exactly the linked Layout item")
+
+
+def same(a, b):
+    return wire.identity(a) == wire.identity(b)
+
+
+class RestoreError(ValueError):
+    """Normal transfers stop if we cannot prove the previous state."""
+
+
+class Update(object):
+    def __init__(self, lw, shot, model, key, ticket, valid=None):
+        self.valid = valid
+        self.lw, self.shot, self.model, self.key = lw, shot, model, key
+        self.folder = os.path.dirname(shot)
+        self.new = wire.sibling(model, ticket, "lwo")
+        self.after = wire.sibling(shot, ticket, "lws")
+        self.backup = self.after[:-4] + "-before.lws"
+        self.saved = self.new[:-4] + "-before.lwo"
+        self.source_copy = self.after[:-4] + "-source.lws"
+        self.before = None
+        self.published = False
+        self.previous = selected(lw)
+        self.time = lw.LWInterfaceInfo().curTime
+        self.hidden = None
+        self.switched = False
+        self.changing = False
+        self.original = wire.read(model)
+
+    def check(self, model):
+        if ((self.valid is not None and not self.valid())
+                or not same(source(self.lw.LWSceneInfo().filename, ".lws"), self.shot)
+                or not same(current(self.lw, self.key), model)
+                or self.lw.LWInterfaceInfo().curTime != self.time):
+            raise ValueError("The open shot, object or frame changed")
+
+    def restore_selection(self, model):
+        if self.switched:
+            self.check(model)
+            if self.hidden and self.hidden != self.key:
+                select(self.lw, self.hidden)
+                self.check(model)
+            if selected(self.lw) != self.previous:
+                select(self.lw, self.previous[0])
+                self.check(model)
+            if selected(self.lw) != self.previous:
+                raise ValueError("Layout did not restore the selection")
+            self.switched = False
+
+    def snapshot(self):
+        self.check(self.model)
+        if len(self.previous) != 1:
+            raise ValueError("Leave one item selected in Layout before updating")
+        self.before = copy(self.lw, self.source_copy, scene=True)
+        self.hidden = scenes.check_scene(self.before, self.folder, self.key, self.model)
+        if self.hidden is None:
+            raise ValueError("Cannot verify Layout's last object selection")
+        self.check(self.model)
+        self.switched = True
+        select(self.lw, self.key)
+        self.check(self.model)
+        self.live = copy(self.lw, self.saved)
+        self.check(self.model)
+        recovery = scenes.repoint(self.before, self.folder, self.key, self.model, self.saved)
+        wire.publish(self.backup, recovery)
+        scenes.compare_scenes(self.before, wire.read(self.backup), self.folder,
+                              self.key, self.model, self.saved)
+        mesh.verify(self.live, wire.read(self.saved))
+
+    def swap(self, expected, model, data, suffix):
+        self.check(expected)
+        self.switched = True
+        select(self.lw, self.key)
+        self.check(expected)
+        # Never ReplaceObjectLayer. On the Phase 0 rig it removed the item
+        # and all bones while reporting success. Only whole, plain props here.
+        self.changing = True
+        command(self.lw, "ReplaceWithObject", model)
+        self.check(model)
+        if selected(self.lw) != [self.key]:
+            raise ValueError("Layout changed the target item during the update")
+        scratch = self.new[:-4] + suffix + ".lwo"
+        actual = copy(self.lw, scratch)
+        mesh.verify(data, actual)
+        discard(scratch, actual)
+        self.restore_selection(model)
+        command(self.lw, "RefreshNow")
+        self.check(model)
+
+    def recover(self):
+        if not self.changing:
+            self.restore_selection(self.model)
+            return
+        # The command may have failed without actually switching objects.
+        # A new shot may also reuse our item ID. Never force a second swap.
+        if (self.valid is None or self.valid()) and same(current(self.lw, self.key), self.model):
+            self.check(self.model)
+            if selected(self.lw) != [self.key]:
+                raise ValueError("Cannot verify the original target after the failed command")
+            actual = copy(self.lw, self.new[:-4] + "-unchanged.lwo")
+            mesh.verify(self.live, actual)
+            self.restore_selection(self.model)
+            raw = copy(self.lw, self.after[:-4] + "-unchanged.lws", scene=True)
+            if self.before != raw:
+                raise ValueError("The original scene changed during the failed command")
+            self.changing = False
+            return
+        # Restore the exact bytes seen by Layout, even if they held unsaved
+        # shaders. Never issue a motion Undo or modify the source on disk.
+        if wire.read(self.saved) != self.live:
+            raise ValueError("The recovery model changed")
+        self.swap(self.new, self.saved, self.live, "-restored")
+        raw = copy(self.lw, self.after[:-4] + "-restored.lws", scene=True)
+        scenes.compare_scenes(self.before, raw, self.folder, self.key, self.model, self.saved)
+
+    def apply(self, staged, authorize):
+        data = None
+        try:
+            self.snapshot()
+            data = mesh.merge(self.original, self.live, staged)
+            wire.publish(self.new, data)
+            self.published = True
+            if wire.read(self.new) != data or wire.read(self.model) != self.original:
+                raise ValueError("A model changed during transfer")
+            self.check(self.model)
+            authorize()
+            self.check(self.model)
+            if wire.read(self.new) != data or wire.read(self.model) != self.original:
+                raise ValueError("The linked files changed while confirming the update")
+            self.swap(self.model, self.new, data, "-verified")
+            raw = copy(self.lw, self.after, scene=True)
+            scenes.compare_scenes(self.before, raw, self.folder, self.key, self.model, self.new)
+            self.check(self.new)
+            discard(self.source_copy, self.before)
+            return wire.digest(data), wire.digest(raw)
+        except Exception as problem:
+            try:
+                self.recover()
+            except Exception as failure:
+                raise RestoreError("Stop. Could not verify recovery (%s). Check %s" %
+                                   (failure, self.backup))
+            if self.changing:
+                raise RestoreError("Previous shape restored. Reconnect the recovery pair %s. %s" %
+                                   (self.backup, problem))
+            discard(self.source_copy, self.before)
+            # Keep the recovery pair even when authorisation expired.
+            if self.published:
+                discard(self.new, data)
+            raise

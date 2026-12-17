@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.2.1"
+version = "0.3.0"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
@@ -150,7 +150,34 @@ label = "LWO Link"
 status = """Select linked meshes in one saved shot. Check Changes first.
 geometry, uv, weights, morphs, materials"""
 
+# UIC-03, UIC-105, UIC-116. Sending is always an explicit action.
 [[panel.button]]
+section = "Open Layout Shot"
+label = "Check Connection"
+command = "lwo_link.link action:openPair"
+
+[[panel.button]]
+section = "Open Layout Shot"
+label = "Update Layout"
+command = "lwo_link.link action:openSend"
+
+[[panel.button]]
+section = "Open Layout Shot"
+label = "Revert Layout Update"
+command = "lwo_link.link action:openRevert"
+
+[[panel.button]]
+section = "Open Layout Shot"
+label = "Check Last Update"
+command = "lwo_link.link action:openConfirm"
+
+[[panel.button]]
+section = "Open Layout Shot"
+label = "Cancel Pending Update"
+command = "lwo_link.link action:openCancel"
+
+[[panel.button]]
+section = "Saved Revisions"
 label = "Check Changes"
 command = "lwo_link.link action:status channels:geometry"
 

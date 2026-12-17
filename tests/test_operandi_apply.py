@@ -1,0 +1,252 @@
+"""Run the Layout apply transaction against generated in-memory scenes."""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from test_live_mesh import _POINTS, _prop
+import operandi_apply
+import operandi_live_mesh as mesh
+import operandi_wire as wire
+
+
+_PROP = 0x10000000
+_PARENT = 0x10000001
+_CAMERA = 0x30000000
+_TARGET = "%08x" % _PROP
+_TICKET = "a" * 32
+
+
+class FakeLayout:
+    """Selection and the last selected object are separate Layout state."""
+
+    LWI_OBJECT = 1
+
+    def __init__(self, shot, prop):
+        self.filename = str(shot)
+        self.paths = {_PROP: str(prop)}
+        self.chosen = [_CAMERA]
+        self.last_object = _PARENT
+        self.curTime = 17 / 24.0
+        self.camera_x = b"4.5"
+        self.mesh = _prop(native=True, color=b"Blue", image=b"Unsaved.png", smooth=0.5)
+        self.calls = []
+        self.fail_once = None
+        self.corrupt_mesh = False
+        self.corrupt_scene = False
+        self.corrupt_restore = False
+        self.target_dependency = b""
+        self.undo_history = ["Camera.Position X=4.5"]
+
+    def LWSceneInfo(self):
+        return self
+
+    def LWItemInfo(self):
+        return self
+
+    def LWInterfaceInfo(self):
+        return self
+
+    def LWObjectInfo(self):
+        # Keep the scene filename property separate from the object API.
+        return self.ObjectInfo(self.paths)
+
+    class ObjectInfo:
+        def __init__(self, paths):
+            self.paths = paths
+
+        def filename(self, item):
+            return self.paths[item]
+
+    def first(self, kind, parent):
+        return _PROP
+
+    def next(self, item):
+        return None
+
+    def selected_items(self):
+        return self.chosen[:]
+
+    def scene_copy(self):
+        prop = self.paths[_PROP].replace("\\", "/").encode()
+        current_object = str((_PROP, _PARENT).index(self.last_object)).encode()
+        return (b"LWSC\n8\nCurrentFrame 17\n"
+                b"LoadObjectLayer 1 10000000 \"" + prop + b"\"\n"
+                b"ParentItem 10000001\nObjectMotion\nChannel 0\n{ Envelope\n3\n"
+                b"Key 0 0 0 0 0 0 0 0 0\nKey 3 1.25 0 0 0 0 0 0 0\n"
+                b"Key 4 2.5 0 0 0 0 0 0 0\nBehaviors 1 1\n}\n"
+                + self.target_dependency
+                + b"AddNullObject 10000001 Prop Parent\n"
+                b"AddCamera 30000000\nCameraMotion\nChannel 0\n{ Envelope\n1\n"
+                b"Key " + self.camera_x + b" 0 0 0 0 0 0 0 0\nBehaviors 1 1\n}\n"
+                b"CurrentCamera 0\nCurrentObject " + current_object + b"\n")
+
+    def command(self, line):
+        action, _, argument = line.partition(" ")
+        if action in ("SaveSceneCopy", "SaveObjectCopy", "ReplaceWithObject"):
+            argument = os.path.normpath(argument)
+        self.calls.append((action, argument))
+        if action == "SelectItem":
+            item = int(argument, 16)
+            self.chosen = [item]
+            if item in (_PROP, _PARENT):
+                self.last_object = item
+        elif action == "SaveSceneCopy":
+            raw = self.scene_copy()
+            if self.corrupt_scene and self._is_updated():
+                self.corrupt_scene = False
+                raw = raw.replace(b"Key 4.5 0", b"Key 1.5 0")
+            if self.fail_once == action:
+                self.fail_once = None
+                return 0
+            Path(argument).write_bytes(raw)
+        elif action == "SaveObjectCopy":
+            if self.chosen != [_PROP]:
+                raise AssertionError("snapshot requested for the wrong item")
+            raw = self.mesh
+            if self.corrupt_mesh and self._is_updated():
+                self.corrupt_mesh = False
+                raw = _prop()
+            if self.corrupt_restore and argument.endswith("-restored.lwo"):
+                raw = _prop()
+            Path(argument).write_bytes(raw)
+        elif action == "ReplaceWithObject":
+            if self.chosen != [_PROP]:
+                raise AssertionError("replacement requested for the wrong item")
+            self.paths[_PROP] = argument
+            self.mesh = Path(argument).read_bytes()
+            if self.fail_once == action:
+                self.fail_once = None
+                return 0
+        elif action != "RefreshNow":
+            raise AssertionError("Unexpected Layout command %r" % line)
+        return 1
+
+    def _is_updated(self):
+        path = self.paths[_PROP]
+        return "-op-" in path and not path.endswith("-before.lwo")
+
+
+class ApplyTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        self.shot = root / "Open Shot.lws"
+        self.model = root / "Original Prop.lwo"
+        self.disk_mesh = _prop()
+        self.model.write_bytes(self.disk_mesh)
+        self.lw = FakeLayout(self.shot, self.model)
+        self.before_live = self.lw.mesh
+        self.before_scene = self.lw.scene_copy()
+        self.shot.write_bytes(self.before_scene.replace(b"Key 4.5 0", b"Key 1.0 0"))
+        self.before_disk = self.shot.read_bytes()
+        self.staged = _prop(points=_POINTS + ((0.5, 0.5, 0),), faces=((0, 1, 4), (1, 2, 3, 4)),
+                            assignments=(b"Trim", b"Paint"), corner=(4, 1, 0.5, 0.25))
+        self.authorized = 0
+
+    def authorize(self):
+        self.authorized += 1
+
+    def update(self, ticket=_TICKET, model=None):
+        return operandi_apply.Update(self.lw, str(self.shot), str(model or self.model), _TARGET, ticket)
+
+    def assert_shot_preserved(self, model):
+        self.assertEqual(self.lw.paths[_PROP], model)
+        self.assertEqual(self.lw.chosen, [_CAMERA])
+        self.assertEqual(self.lw.last_object, _PARENT)
+        self.assertEqual(self.lw.curTime, 17 / 24.0)
+        self.assertEqual(self.lw.undo_history, ["Camera.Position X=4.5"])
+        self.assertEqual(self.lw.scene_copy(), self.before_scene.replace(
+            str(self.model).replace("\\", "/").encode(), model.replace("\\", "/").encode()))
+        self.assertEqual(self.model.read_bytes(), self.disk_mesh)
+        self.assertEqual(self.shot.read_bytes(), self.before_disk)
+        self.assertEqual(self.lw.filename, str(self.shot))
+
+    def replacements(self):
+        return [argument for action, argument in self.lw.calls if action == "ReplaceWithObject"]
+
+    def test_repeated_updates_keep_the_unsaved_shot_and_native_shader(self):
+        first = self.update()
+        digests = first.apply(self.staged, self.authorize)
+        self.assertEqual(digests, (wire.digest(self.lw.mesh), wire.digest(Path(first.after).read_bytes())))
+        self.assertEqual(Path(first.saved).read_bytes(), self.before_live)
+        self.assertIn(b"Unsaved.png", self.lw.mesh)
+        self.assertFalse(Path(first.source_copy).exists())
+        self.assertFalse(Path(first.new[:-4] + "-verified.lwo").exists())
+        self.assertTrue(Path(first.backup).exists())
+        mesh.verify_mesh(self.staged, self.lw.mesh)
+        self.assert_shot_preserved(first.new)
+
+        second = self.update("b" * 32, model=first.new)
+        second.apply(self.disk_mesh, self.authorize)
+        mesh.verify_mesh(self.disk_mesh, self.lw.mesh)
+        self.assertIn(b"Unsaved.png", self.lw.mesh)
+        self.assert_shot_preserved(second.new)
+        self.assertEqual(self.replacements(), [first.new, second.new])
+        self.assertEqual(self.authorized, 2)
+
+    def test_blocks_a_linked_skeleton_before_authorization_or_replacement(self):
+        self.lw.target_dependency = b"AddBone 40000000\n"
+        update = self.update()
+        with self.assertRaisesRegex(ValueError, "skeleton"):
+            update.apply(self.staged, self.authorize)
+        self.assertEqual(self.authorized, 0)
+        self.assertEqual(self.replacements(), [])
+        self.assertFalse(Path(update.new).exists())
+        self.lw.target_dependency = b""
+        self.assert_shot_preserved(str(self.model))
+
+    def test_blocks_a_failed_scene_copy_before_authorization_or_replacement(self):
+        self.lw.fail_once = "SaveSceneCopy"
+        update = self.update()
+        with self.assertRaisesRegex(ValueError, "refused SaveSceneCopy"):
+            update.apply(self.staged, self.authorize)
+        self.assertEqual(self.authorized, 0)
+        self.assertEqual(self.replacements(), [])
+        self.assertFalse(Path(update.new).exists())
+        self.assert_shot_preserved(str(self.model))
+
+    def test_cancel_restores_selection_and_leaves_the_live_object_alone(self):
+        def cancel():
+            raise ValueError("Update cancelled")
+
+        update = self.update()
+        with self.assertRaisesRegex(ValueError, "Update cancelled"):
+            update.apply(self.staged, cancel)
+        self.assertEqual(self.replacements(), [])
+        self.assertFalse(Path(update.new).exists())
+        self.assertFalse(Path(update.source_copy).exists())
+        self.assertEqual(self.lw.mesh, self.before_live)
+        self.assert_shot_preserved(str(self.model))
+
+    def assert_recovery(self, failure):
+        update = self.update()
+        with self.assertRaisesRegex(operandi_apply.RestoreError, "Previous shape restored.*" + failure):
+            update.apply(self.staged, self.authorize)
+        self.assertEqual(self.authorized, 1)
+        self.assertEqual(self.replacements(), [update.new, update.saved])
+        self.assertEqual(self.lw.mesh, self.before_live)
+        self.assertIn(b"Key 4.5 0", Path(update.backup).read_bytes())
+        self.assert_shot_preserved(update.saved)
+
+    def test_recovers_after_changed_mesh_readback(self):
+        self.lw.corrupt_mesh = True
+        self.assert_recovery("point positions")
+
+    def test_recovers_after_live_command_reports_failure_after_swap(self):
+        self.lw.fail_once = "ReplaceWithObject"
+        self.assert_recovery("refused ReplaceWithObject")
+
+    def test_recovers_when_scene_readback_changes_a_camera_key(self):
+        self.lw.corrupt_scene = True
+        self.assert_recovery("changed other shot data")
+
+    def test_reports_unverified_recovery_if_restored_readback_also_differs(self):
+        self.lw.corrupt_mesh = True
+        self.lw.corrupt_restore = True
+        update = self.update()
+        with self.assertRaisesRegex(operandi_apply.RestoreError, "Could not verify recovery") as result:
+            update.apply(self.staged, self.authorize)
+        self.assertIn(update.backup, str(result.exception))
+        self.assertEqual(self.replacements(), [update.new, update.saved])
