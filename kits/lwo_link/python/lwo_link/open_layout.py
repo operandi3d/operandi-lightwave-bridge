@@ -273,6 +273,9 @@ def _check_ready(host, record):
     open_guard.require_idle(host)
     if mark != host.history()["mark"] or host.tag(item, object_link.TAG) != literal:
         raise LinkError("Finish the active tool before updating Layout")
+    if object_link.Link.from_json(literal).to_json() != record.to_json():
+        raise LinkError("The Operandi link changed while checking the update. Send again")
+    return mark
 
 
 def _wait_for_file(path):
@@ -595,15 +598,19 @@ def _run(host, action, window):
             return "No unconfirmed update for this link."
         if action not in ("openSend", "openRevert"):
             raise LinkError("Unknown open shot action")
+        mark = _check_ready(host, record)
         try:
             plan = _prepare(host, record, action == "openRevert")
         except open_model.Unchanged:
             if action != "openSend":
                 raise
+            if _check_ready(host, record) != mark:
+                raise LinkError("The Operandi document changed while checking the update. Send again")
             _probe(record, _checked(record, window))
             return "Up to date with the last verified model. No update sent."
         revisions.require_atomic_tags(host, (record, *plan.following))
-        _check_ready(host, record)
+        if _check_ready(host, record) != mark:
+            raise LinkError("The Operandi document changed while checking the update. Send again")
         return _request(host, plan, pending, window, revert=action == "openRevert")
     except (KeyError, ValueError, TypeError) as exc:
         raise LinkError("Cannot verify the open Layout connection. %s" % exc) from exc

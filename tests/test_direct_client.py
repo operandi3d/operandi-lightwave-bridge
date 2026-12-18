@@ -161,12 +161,36 @@ class DirectClientTests(unittest.TestCase):
         self.patch(direct, "_wait", side_effect=self.receive)
         self.assertFalse(self.wire.offers())
         self.host.active = True
-        with self.assertRaisesRegex(LinkError, "active tool"):
-            self.send(launch=launch)
+        with patch.object(self.host, "export_file", wraps=self.host.export_file) as export:
+            with self.assertRaisesRegex(LinkError, "active tool"):
+                self.send(launch=launch)
+            export.assert_not_called()
         launch.assert_not_called()
         self.host.active = False
         self.assertIn("Sent Test Prop", self.send(window="0", launch=launch))
         launch.assert_called_once_with()
+
+    def test_document_edit_during_export_never_launches_or_requests(self):
+        launch = Mock(side_effect=self.offer)
+        original_export = self.host.export_file
+        mark = 0
+
+        def history():
+            return {"mark": mark, "undo": [], "redo": []}
+
+        def export(*args, **kwargs):
+            nonlocal mark
+            notes = original_export(*args, **kwargs)
+            mark += 1
+            return notes
+
+        with patch.object(self.host, "history", side_effect=history), \
+                patch.object(self.host, "export_file", side_effect=export):
+            with self.assertRaisesRegex(LinkError, "document changed while checking"):
+                self.send(launch=launch)
+        launch.assert_not_called()
+        self.assertFalse(self.wire.pending_requests())
+        self.assertNotIn(link.TAG, self.host.tags[self.item])
 
     def test_cold_launch_cannot_redirect_to_a_new_scene_generation(self):
         def launch():

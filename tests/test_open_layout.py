@@ -397,7 +397,26 @@ class OpenLayoutTests(unittest.TestCase):
     def test_active_tool_does_not_submit_or_add_history(self):
         self.paired()
         self.host.live_tool = True
-        self.refuse("openSend", object_link.LinkError, "active tool")
+        with patch.object(open_layout.open_model, "prepare", wraps=open_layout.open_model.prepare) as prepare:
+            self.refuse("openSend", object_link.LinkError, "active tool")
+            prepare.assert_not_called()
+        self.assertFalse(list(self.inbox.glob("*.request")))
+        self.assertFalse(os.path.lexists(self.pending()))
+
+    def test_edit_during_update_preparation_never_submits(self):
+        self.paired()
+        original = self.record().to_json()
+        prepare = open_layout.open_model.prepare
+
+        def prepare_with_edit(*args, **kwargs):
+            plan = prepare(*args, **kwargs)
+            self.host.mark += 1
+            return plan
+
+        with patch.object(open_layout.open_model, "prepare", side_effect=prepare_with_edit):
+            with self.assertRaisesRegex(object_link.LinkError, "document changed while checking"):
+                self.press("openSend")
+        self.assertEqual(self.record().to_json(), original)
         self.assertFalse(list(self.inbox.glob("*.request")))
         self.assertFalse(os.path.lexists(self.pending()))
 
@@ -414,6 +433,9 @@ class OpenLayoutTests(unittest.TestCase):
             self.assertEqual(self.shot.read_bytes(), self.original_scene)
             self.assertIn(Path(first.object).as_posix().encode(), Path(first.shot).read_bytes())
             with patch.object(open_layout, "_wait", side_effect=AssertionError("duplicate send")):
+                self.host.live_tool = True
+                self.refuse("openSend", object_link.LinkError, "active tool")
+                self.host.live_tool = False
                 self.assertIn("Up to date", self.press("openSend"))
             self.assertEqual(self.host.mark, mark + 1)
             self.move_point(3.)

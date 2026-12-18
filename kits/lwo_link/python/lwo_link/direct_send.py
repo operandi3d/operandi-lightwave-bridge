@@ -115,6 +115,7 @@ def _prepare(host, committed=None):
                       and object_link.Link.from_json(links[0]["tags"][object_link.TAG]).token == committed):
         raise LinkError("This direct-send preview supports one linked prop per Operandi document. "
                         "Select the existing linked prop to update it, or use New Layout Scene")
+    mark = _ready(host)
     item = entry["id"]
     open_model._editable(host, item)
     _identity_placement(host, entry)
@@ -134,7 +135,8 @@ def _prepare(host, committed=None):
     if losses:
         raise LinkError("The selected prop uses unsupported materials. " + " ".join(losses))
     native = materials.fingerprint(host, materials.used_tags(host, [item]))
-    mark = _ready(host)
+    if host.items() != items or _ready(host) != mark:
+        raise LinkError("The Operandi document changed while checking the prop. Send again")
     return NewProp(item, str(entry["name"]), data, native, _document_fingerprint(items, item), mark)
 
 
@@ -471,7 +473,8 @@ def _finish(host, plan, request, result, *, committed=False, destination=None):
         raise _uncertain(request)
     record, batch = _verify_result(current, request, result)
     # Pin the actual scene and object files until the one native tag edit.
-    _ready(host)
+    if _ready(host) != plan.mark:
+        raise _uncertain(request)
     if committed:
         if object_link.selected_link(host).to_json() != record.to_json():
             raise _uncertain(request)
