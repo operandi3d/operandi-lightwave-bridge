@@ -4,9 +4,10 @@ import json
 import os
 import re
 from pathlib import Path
+import sys
 import time
 
-from . import files, object_link, open_guard, open_model, revisions
+from . import files, layout_setup, object_link, open_guard, open_model, revisions
 from .lwo3 import LinkError
 
 # Share the receipt format with the companion without loading the Layout SDK.
@@ -72,7 +73,8 @@ def _options(record):
     if saved != record.shot:
         matches.extend(wire.matches(saved, record.object, target))
     if not matches:
-        raise LinkError("No active match. If Layout is busy, let it finish and try again. " + PAIR)
+        raise LinkError("No active match. " + PAIR + ".\n"
+                        "First use on Mac? Click Copy Layout Setup in Send to Layout.")
     options = {}
     for card in matches:
         if "session" not in card or card.get("live_check") != 1:
@@ -97,7 +99,7 @@ def _verified(record, card, live_scene=None):
 
 
 def _display(host, options, selected=None):
-    # UIC-105. The chooser is populated only on an explicit check. Keep
+    # UIC-105. Both the menu and Check Connection refresh the chooser. Keep
     # the actual tickets behind the labels, never address a sorted index.
     cards = [options[k] for k in sorted(options)]
     labels = [c["session"][:8].upper() + "  " + c["active_name"] for c in cards]
@@ -105,7 +107,7 @@ def _display(host, options, selected=None):
         labels.insert(0, CHOOSE)
         cards.insert(0, None)
     _windows.clear()
-    host.panel_choices(LIVE, "window", labels or ["Check Connection first"])
+    host.panel_choices(LIVE, "window", labels or ["Waiting for Layout"])
     host.panel_set(LIVE, "window", cards.index(selected) if selected else 0)
     _windows.extend(cards)
 
@@ -115,6 +117,36 @@ def _choice(window):
         return None
     index = int(window)
     return _windows[index] if 0 <= index < len(_windows) else None
+
+
+def _destination_message(record, card):
+    return ("Connected to Layout item %s.\n%s\n%s\n"
+            "Finish your edit, then click Update Layout."
+            % (_item(record), _destination(record, card), record.object))
+
+
+def preview(host):
+    """Read the invitation on palette open. Never enter receipt handling here."""
+    if sys.platform != "darwin":
+        return layout_setup.SAVED
+    try:
+        record = object_link.selected_link(host, missing=(
+            "Select a linked mesh and click Check Connection. "
+            "For a new model, choose New Layout Scene.\n"
+            "First use on Mac? Click Copy Layout Setup."))
+        _item(record)
+        with open_guard.exclusive(wire.inbox()):
+            if os.path.lexists(wire.path(record.token, "pending")):
+                return "Update unconfirmed. Click Check Last Update before sending again."
+            _display(host, {})
+            if record.token in _connected:
+                # Reopening the palette must not switch a previously reviewed
+                # window, accept a rewound link or discard live recovery proof.
+                card = _checked(record, None, palette=host)
+                return _destination_message(record, card)
+            return _pair(host, record, 0)
+    except (KeyError, ValueError, TypeError) as error:
+        raise LinkError("Cannot verify the open Layout connection. %s" % error) from error
 
 
 def _pair(host, record, window):
@@ -145,12 +177,10 @@ def _pair(host, record, window):
     if picker:
         _display(host, options, card)
     _connected[record.token] = (record.to_json(), card, set(options), None)
-    return ("Connected to Layout item %s.\n%s\n%s\n"
-            "Move points, edit UVs or bevel the prop, then click Update Layout."
-            % (_item(record), _destination(record, card), record.object))
+    return _destination_message(record, card)
 
 
-def _checked(record, window):
+def _checked(record, window, *, palette=None):
     connection = _connected.get(record.token)
     if connection and connection[0] != record.to_json():
         raise LinkError("The link revision changed in Operandi. Restore it with Redo or "
@@ -160,12 +190,17 @@ def _checked(record, window):
         raise LinkError(CHECK)
     _, card, approved, live_scene = connection
     if not set(options).issubset(approved):
+        if palette is not None and len(options) > 1:
+            _display(palette, options)
         raise LinkError("Layout windows changed. " + CHECK)
     if window not in ("", None) and _choice(window) != card:
         raise LinkError(CHECK)
     if options.get(card["session"]) != card:
         raise LinkError("The Layout connection changed. " + CHECK)
-    return _verified(record, card, live_scene)
+    _verified(record, card, live_scene)
+    if palette is not None:
+        _display(palette, options, card)
+    return card
 
 
 def _successor(record, request):

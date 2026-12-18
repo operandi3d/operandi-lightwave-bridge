@@ -172,6 +172,93 @@ class OpenLayoutTests(unittest.TestCase):
         self.invite()
         self.assertIn("Connected to Layout", self.press(actions["Check Connection"].split(":")[1]))
 
+    def show(self):
+        with patch.dict(sys.modules, {"operandi": self.host}), patch.object(sys, "platform", "darwin"), \
+                patch.object(self.host, "run", create=True) as command:
+            lwo_link.show()
+            command.assert_called_once_with("layout.window hash:kit.lwo_link.live open:true")
+        return self.host.status[open_layout.LIVE, "status"]
+
+    def test_menu_checks_one_prop_before_the_first_manual_update(self):
+        self.invite()
+        before = self.host.history(), self.record().to_json()
+        for _ in range(2):
+            status = self.show()
+            self.assertIn("10000000", status)
+            self.assertIn(str(self.model), status)
+            self.assertIn(str(self.shot), status)
+            self.assertIn("Update Layout", status)
+        self.assertEqual(before, (self.host.history(), self.record().to_json()))
+        self.assertFalse(list(self.inbox.glob("*.request")))
+        self.assertFalse(list(self.root.glob("*-op-*")))
+        self.assertFalse(self.proof.called)
+        with patch.object(open_layout, "_wait", side_effect=lambda path: self.respond()):
+            self.assertIn("Updated", self.live("openSend"))
+            self.assertIn(self.record().object, self.show())
+            self.move_point(4.)
+            self.assertIn("Updated", self.live("openSend"))
+        self.host.undo()
+        self.assertIn("Restore it with Redo", self.show())
+
+    def test_first_visit_guides_without_selecting_or_writing(self):
+        self.host.selected = []
+        self.assertIn("New Layout Scene", self.show())
+        self.assertEqual(self.host.selected, [])
+        self.host.selected = [self.host.add(copy.deepcopy(PLAIN))]
+        self.assertIn("Copy Layout Setup", self.show())
+        self.host.selected = [self.item]
+        self.assertIn("Operandi Connect", self.show())
+        self.assertFalse(list(self.inbox.glob("*.request")))
+        self.assertFalse(open_layout._connected)
+
+    def test_opening_palette_never_chooses_another_window(self):
+        self.invite()
+        self.assertIn("Connected", self.show())
+        other = self.wire.new_id()
+        self.invite(key=other)
+        self.assertIn("windows changed", self.show())
+        self.assertEqual(self.host.status[open_layout.LIVE, "window"], 0)
+        with self.assertRaisesRegex(object_link.LinkError, "windows changed"):
+            self.live("openSend")
+        os.remove(self.wire.path(self.key, "listen"))
+        self.assertIn("windows changed", self.show())
+        with self.assertRaisesRegex(object_link.LinkError, "windows changed"):
+            self.live("openSend")
+        self.assertFalse(list(self.inbox.glob("*.request")))
+        self.assertIn("Connected", self.live("openPair"))
+
+    def test_menu_requires_explicit_choice_and_remembers_reviewed_window(self):
+        self.invite()
+        self.invite(key=self.wire.new_id())
+        self.assertIn("Multiple Layout sessions", self.show())
+        choices = self.host.status[open_layout.LIVE, "window.choices"]
+        chosen = choices.index(self.key[:8].upper() + "  Scene.lws")
+        with self.assertRaisesRegex(object_link.LinkError, "Check Connection"):
+            self.live("openSend", chosen)
+        self.assertIn("Connected", self.live("openPair", chosen))
+        self.assertIn("Connected", self.show())
+        self.assertEqual(self.host.status[open_layout.LIVE, "window"], chosen)
+
+    def test_palette_does_not_check_a_late_receipt_or_approve_reconnect(self):
+        self.invite()
+        self.show()
+        with patch.object(open_layout, "_wait"):
+            with self.assertRaisesRegex(object_link.LinkError, "unconfirmed"):
+                self.live("openSend")
+        self.respond(session=self.wire.new_id())
+        before = self.host.history(), self.record().to_json(), Path(self.pending()).read_bytes()
+        self.assertIn("Check Last Update", self.show())
+        self.assertFalse(self.proof.called)
+        self.assertFalse(open_layout._reviewed)
+        self.assertEqual(before, (self.host.history(), self.record().to_json(),
+                                  Path(self.pending()).read_bytes()))
+        with self.assertRaisesRegex(object_link.LinkError, "window changed"):
+            self.live("openConfirm")
+        self.assertIn("Check Layout window", self.live("openPair"))
+        self.assertIn("Check Last Update", self.show())
+        self.assertIn("Updated", self.live("openConfirm"))
+        self.assertIn("Up to date", self.live("openSend"))
+
     def test_pairing_requires_matching_fresh_card_and_explicit_review(self):
         self.refuse("openPair", object_link.LinkError, "Operandi Connect")
         wrong_item = self.invite(target="10000001")

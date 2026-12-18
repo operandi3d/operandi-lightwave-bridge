@@ -140,13 +140,13 @@ def _selected(host):
     return [i for i in host.items() if i.get("selected")]
 
 
-def selected_link(host):
+def selected_link(host, *, missing=MISSING):
     picked = _selected(host)
     if not picked:
-        raise LinkError(MISSING)
+        raise LinkError(missing)
     value = (picked[0].get("tags") or {}).get(TAG)
     if not value:
-        raise LinkError(MISSING)
+        raise LinkError(missing)
     link = Link.from_json(value)
     members = set(link.ids)
     tagged = {i["id"]: (i.get("tags") or {}).get(TAG) for i in host.items()}
