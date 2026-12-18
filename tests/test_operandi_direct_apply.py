@@ -408,7 +408,8 @@ class DirectApplyTests(unittest.TestCase):
         self.lw = FakeLayout()
         self.lw.selected = None
         self.lw.content_dir = str(self.root)
-        record = b"ContentDir :" + str(self.root)[1:].encode() + b"\n"
+        content = str(self.root)
+        record = b"ContentDir " + (content if self.root.drive else ":" + content[1:]).encode() + b"\n"
         change = self.addition()
         def import_scene():
             self.imported(change, self.lw, self.stage)
@@ -469,7 +470,8 @@ class DirectApplyTests(unittest.TestCase):
     def test_transformed_preserves_existing_content_row(self):
         data = _prop(points=LOCAL_POINTS)
         self.stage.write_bytes(data)
-        record = b"ContentDir :" + str(self.root)[1:].encode() + b"\n"
+        content = str(self.root)
+        record = b"ContentDir " + (content if self.root.drive else ":" + content[1:]).encode() + b"\n"
         self.lw.extra_scene = record
         change = self.addition()
         change.apply(data, self.approve, PLACEMENT, lambda: self.imported(change, self.lw, self.stage))
