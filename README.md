@@ -1,14 +1,20 @@
 # Operandi LightWave Bridge
 
-Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds twelve panels in Operandi. Layout companions update an open prop, create checkpoints, report changes and sample joint motion.
+Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds twelve panels in Operandi. Layout companions receive new props, update open props, create checkpoints, report changes and sample joint motion.
 
 **Development preview.** The kit needs an Operandi build with LightWave file support and the [kit Python APIs](https://github.com/operandi3d/operandi/pull/1583), LWSC 8 scene export and object-space MDD export. The link, shot revisions and skeleton transfer live in the kit.
+
+The direct-send preview also requires the generic read-only `operandi.tool.ready` query. Until that host query is available, live send commands refuse safely. The saved-revision tools remain available.
 
 ## Get started
 
 For a packaged preview, choose **System → Install Kit…** and open the `.opkit`. Restart Operandi after updating a previous install. For a source install, run `operandi.kit.openFolder` to locate the Kits folder. Copy [kits/lwo_link](kits/lwo_link) there as a folder, keeping `kit.toml` directly inside `lwo_link`. Restart Operandi and turn on **LWO Link** under **System → Kits**.
 
 ### Start with a model in Operandi
+
+On macOS with Layout 2025.0.5, try [Send to Layout](kits/lwo_link/README.md#send-one-new-prop-to-layout) for a new polygon prop, including uniform SubDs and Catmull-Clark meshes. Set up the companion once. Select the mesh in Operandi and click **Kits → LWO Link → Send to Layout**. An authenticated, unambiguous running destination can receive the new prop directly. After confirmation, **Update Layout** reuses the same item.
+
+Static translation, rotation and positive scale are supported for a single ordinary prop. For assemblies, shear, custom pivots, mirrored or zero scale, skeletons or motion, use New Layout Scene.
 
 1. Select your meshes and any cameras or lights you want. Choose **Kits → LWO Link → New Layout Scene…**. Pick a new `.lws` and choose **Linked base model**. [Check the other modes](kits/lwo_link/README.md#new-layout-scene) for a frozen shape, an editable skeleton or motion finished in Operandi. For a Mac batch render, use **Frame copies** to avoid the [MD Reader exit crash](kits/lwo_link/README.md#render-motion-finished-in-operandi).
 2. Click **Check New Scene**. Review the layers, placement parents, conversion notes and output paths, then **Write New Scene**. Save the Operandi document. Open the new shot in Layout.
@@ -20,8 +26,8 @@ For several independent object files, use **Create Link…** once per object. Lo
 
 Live updates are an experimental preview for macOS with Layout 2025.0.5. Try it on disposable work copies. Use saved revisions on Windows.
 
-1. **Once per installation** open **Kits → LWO Link → Send to Layout…** and click **Copy Layout Setup**. Paste into **Utilities → Command Input** in Layout and press Return. If **Operandi Connect** from preview 0.3.2 already works, skip this step.
-2. **Once per shot** select the prop in Layout and run **Operandi Connect**. Select the linked mesh in Operandi and choose **Send to Layout…**. Check the displayed shot and prop. If the panel was already open, click **Check Connection**.
+1. **Once per installation** follow the [companion setup](kits/lwo_link/layout/README.md#enable-send-to-layout). Restart Layout after updating an older companion.
+2. A prop sent directly has its connection already. For an older saved link, select the prop in Layout and run **Operandi Connect**, then select its linked mesh in Operandi and choose **Send to Layout**. Check the displayed shot and prop. Use **Check Connection** after reopening or switching scenes.
 3. **After each edit** finish the tool and click **Update Layout**. Wait for confirmation before saving or editing again.
 
 Use the [artist walkthrough](kits/lwo_link/README.md#update-one-prop-in-an-open-layout-shot) for supported edits, backups and recovery. Sending from **Review Shot Changes…** remains paused.

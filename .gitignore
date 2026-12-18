@@ -6,6 +6,7 @@ __pycache__/
 *.opscene
 *.lwo
 *.lws
+!kits/lwo_link/layout/Starter.lws
 *.mdd
 *.lwobs
 *.lwack

@@ -55,6 +55,18 @@ def _saved_name(record):
 
 
 def _destination(record, card):
+    if card.get("direct") == 1:
+        # A private companion snapshot belongs to a live scene generation,
+        # including an untitled scene. The signed generation is the address.
+        from . import direct_send
+        if not direct_send.direct_wire.enabled():
+            raise LinkError("Send to Layout is disabled. Enable the companion before checking the connection")
+        matches = [offer for offer in direct_send.direct_wire.offers()
+                   if offer["session"] == card["session"] and offer["generation"] == card["active"]
+                   and offer["scene"] == card["active_name"]]
+        if len(matches) != 1:
+            raise LinkError("The Layout scene changed. Check the destination again")
+        return card["active_name"]
     # A verified copy can itself be open. Later sends rotate the copy's
     # ticket but must still refer to that same window in this same folder.
     label = card["active_name"]
@@ -89,6 +101,11 @@ def _options(record):
 
 def _verified(record, card, live_scene=None):
     active = _destination(record, card)
+    if card.get("direct") == 1:
+        if card != wire.private_invite(card["key"], record.shot, record.object, _item(record),
+                                       active, card["session"], card["active"]):
+            raise LinkError("The private Layout link changed. Check the connection")
+        return card
     offered = record.shot if card["shot"] == wire.identity(record.shot) else active
     if (wire.identity(offered) != card["shot"]
             or card != wire.invite(card["key"], offered, record.object, _item(record),
@@ -125,6 +142,18 @@ def _destination_message(record, card):
             % (_item(record), _destination(record, card), record.object))
 
 
+def adopt_direct(host, record, session):
+    """Remember only the live companion that independently verified the first send."""
+    options = _options(record)
+    card = options.get(session)
+    if card is None or card.get("direct") != 1:
+        raise LinkError("The added prop has been linked, but Layout's connection changed")
+    _verified(record, card)
+    _connected[record.token] = (record.to_json(), card, {session}, None)
+    _display(host, {session: card}, card)
+    return _destination_message(record, card)
+
+
 def preview(host):
     """Read the invitation on palette open. Never enter receipt handling here."""
     if sys.platform != "darwin":
@@ -135,6 +164,9 @@ def preview(host):
             "For a new model, choose New Layout Scene.\n"
             "First use on Mac? Click Copy Layout Setup."))
         _item(record)
+        from . import direct_send
+        if direct_send.has_pending(record):
+            return "Send unconfirmed. Click Check Pending Send before updating Layout."
         with open_guard.exclusive(wire.inbox()):
             if os.path.lexists(wire.path(record.token, "pending")):
                 return "Update unconfirmed. Click Check Last Update before sending again."
@@ -156,6 +188,9 @@ def _pair(host, record, window):
     try:
         options = _options(record)
     except (LinkError, OSError, ValueError):
+        from . import direct_send
+        if direct_send.is_direct(record):
+            return direct_send.adopt_revision(host, record, window)
         if picker:
             _display(host, {})
         raise
@@ -230,14 +265,17 @@ def _follow(record, request, card):
 
 
 def _check_ready(host, record):
-    # Dispatch the exact, existing tag through the same editing guard as
-    # the eventual commit. A live tool must refuse before we touch Layout.
+    # A no-op item edit may yield a live tool under UIC-307. Use the
+    # same read-only readiness proof as the first send.
     item = record.ids[0]
     literal = host.tag(item, object_link.TAG)
     mark = host.history()["mark"]
-    host.set_tag(item, object_link.TAG, literal)
+    open_guard.require_idle(host)
     if mark != host.history()["mark"] or host.tag(item, object_link.TAG) != literal:
         raise LinkError("Finish the active tool before updating Layout")
+    if object_link.Link.from_json(literal).to_json() != record.to_json():
+        raise LinkError("The Operandi link changed while checking the update. Send again")
+    return mark
 
 
 def _wait_for_file(path):
@@ -386,7 +424,20 @@ def _finish(host, plan, request, pending, result, *, delayed=False, review=False
         batch.watch(source, expected)
     _check_publication(host, request, pending)
     if review:
-        options = _options(new)
+        try:
+            options = _options(new)
+        except (LinkError, OSError, ValueError):
+            from . import direct_send
+            if (not direct_send.is_direct(new)
+                    or any(wire.matches(new.shot, new.object, _item(new)))):
+                raise
+            # Only deliberate Check Connection may establish a new window
+            # for this verified pending revision. The old native tag remains
+            # authoritative until the separate confirmation below.
+            session = direct_send.recheck_revision(host, new, window, record)
+            options = _options(new)
+            if session not in options or options[session].get("direct") != 1:
+                raise _unconfirmed(record, ticket)
         if len(options) != 1:
             raise LinkError("Keep only the intended updated Layout window connected for recovery")
         card = next(iter(options.values()))
@@ -515,6 +566,9 @@ def _run(host, action, window):
     try:
         record = object_link.selected_link(host)
         _item(record)
+        from . import direct_send
+        if direct_send.has_pending(record):
+            raise LinkError("Send unconfirmed. Click Check Pending Send before updating Layout")
         pending = wire.path(record.token, "pending")
         if os.path.lexists(pending):
             request = wire.load(pending)
@@ -544,15 +598,19 @@ def _run(host, action, window):
             return "No unconfirmed update for this link."
         if action not in ("openSend", "openRevert"):
             raise LinkError("Unknown open shot action")
+        mark = _check_ready(host, record)
         try:
             plan = _prepare(host, record, action == "openRevert")
         except open_model.Unchanged:
             if action != "openSend":
                 raise
+            if _check_ready(host, record) != mark:
+                raise LinkError("The Operandi document changed while checking the update. Send again")
             _probe(record, _checked(record, window))
             return "Up to date with the last verified model. No update sent."
         revisions.require_atomic_tags(host, (record, *plan.following))
-        _check_ready(host, record)
+        if _check_ready(host, record) != mark:
+            raise LinkError("The Operandi document changed while checking the update. Send again")
         return _request(host, plan, pending, window, revert=action == "openRevert")
     except (KeyError, ValueError, TypeError) as exc:
         raise LinkError("Cannot verify the open Layout connection. %s" % exc) from exc

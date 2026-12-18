@@ -10,6 +10,22 @@ LOCK_NAME = "client.lock"
 BUSY = "Another Operandi window is checking or updating Layout. Try again when it finishes"
 
 
+
+def require_idle(host):
+    """Read the host's generic idle modeling-session flag without yielding tools."""
+    compatibility = "This Operandi build cannot verify tool readiness. Use a compatible host build before sending or updating Layout."
+    if not callable(getattr(host, "query", None)):
+        raise LinkError(compatibility)
+    try:
+        ready = host.query("operandi.tool.ready")
+    except getattr(host, "CommandError", RuntimeError) as error:
+        raise LinkError(compatibility) from error
+    if ready is False:
+        raise LinkError("Finish the active tool or selection before sending or updating Layout")
+    if ready is not True:
+        raise LinkError(compatibility)
+
+
 def _acquire(fd):
     if os.name == "nt":
         import msvcrt

@@ -1,15 +1,21 @@
 # Layout 2025 companions
 
-## Connect an open prop
+## Enable Send to Layout
 
 **Experimental macOS preview for Layout 2025.0.5.** Test with disposable work copies. Use saved revisions on Windows.
 
-**Set up once**. If you already use the 0.3.2 companion, keep it in place. Otherwise restart Layout if an older version was loaded. Choose **Kits → LWO Link → Send to Layout… → Copy Layout Setup** in Operandi. In Layout open **Utilities → Command Input**, paste and press Return. The button uses the Mac clipboard utility `pbcopy` to copy one `AddPlugins` command pointing to the installed kit. Only Layout registers the plug-in, when you run the command. Keep LWO Link installed.
+**Set up once.** Restart Layout if an older companion was loaded. Choose **Kits → LWO Link → Send to Layout → Copy Layout Setup** in Operandi. In Layout open **Utilities → Command Input**, paste and press Return. Then enter `Generic_OperandiEnableSend` and press Return. Layout enables the preview's local receiver. Keep LWO Link installed. Use the same local login for both applications.
 
 If the path needs a file picker, use **Add Plug-ins** in Layout and choose `OperandiOpen.py` from the installed kit’s `layout` folder. Keep its helpers together. Run `operandi.kit.openFolder` in Operandi to locate the Kits folder.
 
+The receiver advertises the current scene and its process identity only while it can verify its local connection. Transformed props require the matching companion. It authenticates a private, generated single-object scene with nine static transform channels and loads only that object. The existing scene and new live item are checked before confirming the link. Explicit sends use authenticated one-use requests in a private per-user folder. A new scene or render invalidates the old connection. Use **Operandi Disconnect** (`Generic_OperandiDisconnect`) to disable direct sending and stop the companion. Enable it again explicitly when needed.
+
+## Connect an open prop
+
+New props sent through the [direct workflow](../README.md#send-one-new-prop-to-layout) link automatically. The following steps apply to an existing saved link.
+
 1. Open a saved work copy. Keep the linked LWO3 and LWSC 8 shot in the same local folder with simple ASCII paths. Stop any checkpoint observation and remove its scene Master before trying the update.
-2. Select one supported linked prop and run **Operandi Connect** from Generic plug-ins. This starts the **Operandi Open Shot** Master for this session. The Command Input equivalent is `Generic_OperandiConnect`. In Operandi select the matching mesh and choose **Send to Layout…**. Verify the displayed destination. Click **Check Connection** if the panel was already open. If several windows match, choose the eight-character code from **Operandi Connect** and click **Check Connection**. Follow the [update and revert walkthrough](../README.md#update-one-prop-in-an-open-layout-shot).
+2. Select one supported linked prop and run **Operandi Connect** from Generic plug-ins. This starts the **Operandi Open Shot** Master for this session. The Command Input equivalent is `Generic_OperandiConnect`. In Operandi select the matching mesh and choose **Send to Layout**. Verify the displayed destination. Click **Check Connection** if the panel was already open. If several windows match, choose the eight-character code from **Operandi Connect** and click **Check Connection**. Follow the [update and revert walkthrough](../README.md#update-one-prop-in-an-open-layout-shot).
 3. While updating, leave one item selected in Layout. Let the command finish before editing, rendering or opening another scene. Check the open shot and the reported verified copy before saving. Use **Operandi Disconnect** (`Generic_OperandiDisconnect`) when finished. Loading another shot or starting a render ends the connection.
 
 The companion saves a recovery pair beside the source before replacing the single linked prop. If Operandi reports an unconfirmed update, use **Check Last Update** before sending again. It checks the live mesh and selection. If you reconnected to the updated prop, use **Check Connection** first, review the window code, then confirm. See [recovery steps](../README.md#update-one-prop-in-an-open-layout-shot) for an interrupted request. If recovery needs attention, open the reported `-before.lws` separately with its matching `-before.lwo` and verify the scene. Keep the original files and the verified copies until you have checked the result.

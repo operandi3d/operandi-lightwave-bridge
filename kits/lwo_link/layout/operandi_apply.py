@@ -20,6 +20,23 @@ def source(raw, ext):
     return os.path.normpath(name)
 
 
+def _verify_default_adaptive_settings(raw, key):
+    """The generated APS.Level map is disposable only with native defaults."""
+    from operandi_direct_apply import _items
+    items = _items(raw)
+    start = items[key.encode("ascii")]
+    end = min([index for index in items.values() if index > start] or [len(raw.splitlines())])
+    block = b" ".join(b"\n".join(raw.splitlines()[start:end]).split())
+    parameters = b" ".join(
+        b"{ %s 0 { VariantParameter 3 0 { ParameterValue %s 0 } } }" % (name, value)
+        for name, value in ((b"ObjectLevel", b"3"), (b"PolygonLevel", b"3"), (b"PolygonPixelSize", b"256")))
+    aps = b"{ APS Version 1 Method 0 { VParm " + parameters + b" } }"
+    expected = b"SubPatchLevel 3 3 APSDisplay " + aps + b" APSRender " + aps
+    if (block.count(b"SubPatchLevel ") != 1 or block.count(b"APSDisplay ") != 1 or
+            block.count(b"APSRender ") != 1 or expected not in block):
+        raise ValueError("Custom Layout subdivision levels require a saved revision")
+
+
 def selected(lw):
     return ["%08x" % int(item) for item in lw.LWInterfaceInfo().selected_items()]
 
@@ -80,8 +97,9 @@ class RestoreError(ValueError):
 
 
 class Update(object):
-    def __init__(self, lw, shot, model, key, ticket, valid=None):
+    def __init__(self, lw, shot, model, key, ticket, valid=None, private=False):
         self.valid = valid
+        self.private = private
         self.lw, self.shot, self.model, self.key = lw, shot, model, key
         self.folder = os.path.dirname(shot)
         self.new = wire.sibling(model, ticket, "lwo")
@@ -94,20 +112,43 @@ class Update(object):
         self.previous = selected(lw)
         self.time = lw.LWInterfaceInfo().curTime
         self.hidden = None
+        self.grid = None
         self.switched = False
         self.changing = False
         self.original = wire.read(model)
+        self.poses = None
 
     def check(self, model):
         if ((self.valid is not None and not self.valid())
-                or not same(source(self.lw.LWSceneInfo().filename, ".lws"), self.shot)
+                or (not self.private and not same(source(self.lw.LWSceneInfo().filename, ".lws"), self.shot))
                 or not same(current(self.lw, self.key), model)
                 or self.lw.LWInterfaceInfo().curTime != self.time):
             raise ValueError("The open shot, object or frame changed")
 
+    def scene_copy(self, name):
+        if not self.private:
+            return copy(self.lw, name, scene=True)
+        # A direct send's durable private scene may be outside Layout's
+        # content folder. Resolve object paths from their live IDs.
+        from operandi_direct_apply import normalize_snapshot
+        scratch = name[:-4] + "-raw.lws"
+        raw = copy(self.lw, scratch, scene=True)
+        data = normalize_snapshot(self.lw, raw)
+        wire.publish(name, data)
+        discard(scratch, raw)
+        return data
+
     def restore_selection(self, model):
         if self.switched:
             self.check(model)
+            if self.private:
+                from operandi_direct_apply import restore_grid, restore_selection
+                restore_selection(self.lw, self.previous, self.hidden)
+                self.check(model)
+                restore_grid(self.lw, self.grid)
+                self.check(model)
+                self.switched = False
+                return
             if self.hidden and self.hidden != self.key:
                 select(self.lw, self.hidden)
                 self.check(model)
@@ -120,9 +161,15 @@ class Update(object):
 
     def snapshot(self):
         self.check(self.model)
-        if len(self.previous) != 1:
+        if self.private:
+            from operandi_direct_apply import pose_samples
+            self.poses = pose_samples(self.lw)
+        if not self.previous or (not self.private and len(self.previous) != 1):
             raise ValueError("Leave one item selected in Layout before updating")
-        self.before = copy(self.lw, self.source_copy, scene=True)
+        self.before = self.scene_copy(self.source_copy)
+        if self.private:
+            from operandi_direct_apply import verified_grid
+            self.grid = verified_grid(self.before)
         self.hidden = scenes.check_scene(self.before, self.folder, self.key, self.model)
         if self.hidden is None:
             raise ValueError("Cannot verify Layout's last object selection")
@@ -143,9 +190,15 @@ class Update(object):
         before, live = None, None
         try:
             self.check(self.model)
-            if len(self.previous) != 1:
+            if self.private:
+                from operandi_direct_apply import pose_samples
+                self.poses = pose_samples(self.lw)
+            if not self.previous or (not self.private and len(self.previous) != 1):
                 raise ValueError("Leave one item selected in Layout before checking the update")
-            before = copy(self.lw, self.source_copy, scene=True)
+            before = self.scene_copy(self.source_copy)
+            if self.private:
+                from operandi_direct_apply import verified_grid
+                self.grid = verified_grid(before)
             self.hidden = scenes.check_scene(before, self.folder, self.key, self.model)
             if self.hidden is None:
                 raise ValueError("Cannot verify Layout's last object selection")
@@ -160,7 +213,10 @@ class Update(object):
             mesh.verify_mesh(self.original, live)
         finally:
             try:
+                switched = self.switched
                 self.restore_selection(self.model)
+                if switched and self.private:
+                    self._verify_probe(before)
             finally:
                 discard(self.saved, live)
                 discard(self.source_copy, before)
@@ -168,6 +224,20 @@ class Update(object):
         if wire.read(self.model) != self.original:
             raise ValueError("The accepted model changed during verification")
         return wire.digest(before)
+
+    def _verify_probe(self, before):
+        from operandi_direct_apply import _same_rows, pose_samples
+        self.check(self.model)
+        if pose_samples(self.lw, self.poses) != self.poses:
+            raise ValueError("A Layout item pose changed during verification")
+        name = self.after[:-4] + "-checked.lws"
+        restored = self.scene_copy(name)
+        try:
+            if not _same_rows(before.splitlines(True), restored.splitlines(True)):
+                raise ValueError("The Layout scene changed during verification")
+        finally:
+            discard(name, restored)
+        self.check(self.model)
 
     def swap(self, expected, model, data, suffix, authorize=None):
         self.check(expected)
@@ -188,7 +258,12 @@ class Update(object):
         mesh.verify(data, actual)
         discard(scratch, actual)
         self.restore_selection(model)
-        command(self.lw, "RefreshNow")
+        if self.private:
+            from operandi_direct_apply import pose_samples
+            if pose_samples(self.lw, self.poses) != self.poses:
+                raise ValueError("A Layout item pose changed during the update")
+        else:
+            command(self.lw, "RefreshNow")
         self.check(model)
 
     def recover(self):
@@ -206,7 +281,7 @@ class Update(object):
             actual = copy(self.lw, self.new[:-4] + "-unchanged.lwo")
             mesh.verify(self.live, actual)
             self.restore_selection(self.model)
-            raw = copy(self.lw, self.after[:-4] + "-unchanged.lws", scene=True)
+            raw = self.scene_copy(self.after[:-4] + "-unchanged.lws")
             if self.before != raw:
                 raise ValueError("The original scene changed during the failed command")
             self.changing = False
@@ -216,13 +291,15 @@ class Update(object):
         if wire.read(self.saved) != self.live:
             raise ValueError("The recovery model changed")
         self.swap(self.new, self.saved, self.live, "-restored")
-        raw = copy(self.lw, self.after[:-4] + "-restored.lws", scene=True)
+        raw = self.scene_copy(self.after[:-4] + "-restored.lws")
         scenes.compare_scenes(self.before, raw, self.folder, self.key, self.model, self.saved)
 
     def apply(self, staged, authorize):
         data = None
         try:
             self.snapshot()
+            if mesh._load(self.live, "Current Layout copy").default_adaptive_levels:
+                _verify_default_adaptive_settings(self.before, self.key)
             data = mesh.merge(self.original, self.live, staged)
             wire.publish(self.new, data)
             self.published = True
@@ -236,7 +313,7 @@ class Update(object):
                     raise ValueError("The linked files changed while confirming the update")
 
             self.swap(self.model, self.new, data, "-verified", confirm)
-            raw = copy(self.lw, self.after, scene=True)
+            raw = self.scene_copy(self.after)
             scenes.compare_scenes(self.before, raw, self.folder, self.key, self.model, self.new)
             self.check(self.new)
             discard(self.source_copy, self.before)

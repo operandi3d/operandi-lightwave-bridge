@@ -98,8 +98,9 @@ def _plain(obj):
         raise LinkError("Unknown surface or object dependencies. Use a saved revision")
     block = topology._blocks(obj)[0]
     topology._check_block(block)
-    if any(c.id == b"POLS" and c.data[:4] != b"FACE" for c in block):
-        raise LinkError("Update Layout requires ordinary polygon faces")
+    polygons = topology._polygons(block)
+    if len(polygons) != 1 or polygons[0][:4] not in (b"FACE", b"PTCH", b"SUBD"):
+        raise LinkError("Live Layout transfers require one polygon type per mesh: faces, SubDs or Catmull-Clark")
 
 
 def _editable(host, item):
