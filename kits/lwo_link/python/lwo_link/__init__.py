@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import new_scene, open_layout, review, sampled, sync
+from . import layout_setup, new_scene, open_layout, review, sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -25,6 +25,29 @@ def start(kit):
 def stop():
     new_scene.cancel()
     open_layout.cancel()
+
+
+def show():
+    """UIC-03, UIC-116. Show a destination, never submit or confirm an update."""
+    import operandi
+    operandi.run("layout.window hash:kit.lwo_link.live open:true")
+    try:
+        message = open_layout.preview(operandi)
+    except (LinkError, operandi.CommandError, OSError) as error:
+        # No connection yet is a normal first visit to the palette.
+        message = str(error)
+    operandi.panel_set(open_layout.LIVE, "status", message)
+
+
+def copySetup():
+    """Explicit clipboard action. Layout owns the decision to load the plug-in."""
+    import operandi
+    try:
+        message = layout_setup.copy_setup()
+    except LinkError as error:
+        operandi.panel_set(open_layout.LIVE, "status", str(error))
+        raise
+    operandi.panel_set(open_layout.LIVE, "status", message)
 
 
 def link(action="", file="", shot="", channels="geometry", replace="false", send="",

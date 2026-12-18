@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.3.2"
+version = "0.3.3"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
@@ -13,6 +13,19 @@ description = "Link mesh layers to an LWO3 object and transfer selected changes.
 
 [python]
 path = "python"
+
+[permissions]
+programs = ["pbcopy"]
+
+[[python.command]]
+name = "show"
+label = "Send to Layout…"
+description = "Show the selected prop and check its Layout window without sending changes."
+
+[[python.command]]
+name = "copySetup"
+label = "Copy Layout Setup"
+description = "Copy the command that registers this kit’s plug-in in Mac Layout."
 
 [[python.command]]
 name = "link"
@@ -22,12 +35,12 @@ args = ["action", "file", "shot", "channels", "replace", "send", "receive", "mod
 
 # UIC-03, UIC-105, UIC-116. A check always precedes publication.
 [[menu]]
-path = "LWO Link/New Layout Scene…"
-command = "layout.window hash:kit.lwo_link.newScene"
+path = "LWO Link/Send to Layout…"
+command = "lwo_link.show"
 
 [[menu]]
-path = "LWO Link/Send to Layout…"
-command = "layout.window hash:kit.lwo_link.live"
+path = "LWO Link/New Layout Scene…"
+command = "layout.window hash:kit.lwo_link.newScene"
 
 [[menu]]
 path = "LWO Link/Create Link…"
@@ -103,6 +116,11 @@ section = "Review"
 label = "Cancel Scene Check"
 command = "lwo_link.link action:sceneCancel"
 
+[[panel.button]]
+section = "Linked Model"
+label = "Send to Layout…"
+command = "lwo_link.show"
+
 [[panel]]
 id = "create"
 label = "Create LWO Link"
@@ -152,14 +170,14 @@ command = "lwo_link.link action:checkpoint"
 [[panel]]
 id = "live"
 label = "Send to Layout"
-status = """In Layout, select the prop and run Operandi Connect.
-Select its linked mesh here and check the connection."""
+status = """First use on Mac? Click Copy Layout Setup.
+In Layout, run Operandi Connect on the prop. Select its linked mesh here and click Check Connection."""
 
 [[panel.field]]
 key = "window"
 label = "Window"
 kind = "choice"
-choices = ["Check Connection first"]
+choices = ["Waiting for Layout"]
 default = 0
 
 [[panel.button]]
@@ -183,6 +201,16 @@ command = "lwo_link.link action:openConfirm"
 section = "Pending Update"
 label = "Cancel Pending Update"
 command = "lwo_link.link action:openCancel"
+
+[[panel.button]]
+section = "Get Started"
+label = "Copy Layout Setup"
+command = "lwo_link.copySetup"
+
+[[panel.button]]
+section = "Get Started"
+label = "New Layout Scene…"
+command = "layout.window hash:kit.lwo_link.newScene open:true"
 
 [[panel]]
 id = "transfer"

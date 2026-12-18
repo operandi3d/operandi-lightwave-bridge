@@ -20,7 +20,11 @@ For several independent object files, use **Create Link…** once per object. Lo
 
 Live updates are an experimental preview for macOS with Layout 2025.0.5. Try it on disposable work copies. Use saved revisions on Windows.
 
-Start with a saved work copy and one linked prop. In Layout [register the companion](kits/lwo_link/layout/README.md#connect-an-open-prop) and run **Operandi Connect** for the prop. In Operandi select the matching mesh and click **Send to Layout… → Check Connection**. Finish the modeling tool and click **Update Layout**. Use the [artist walkthrough](kits/lwo_link/README.md#update-one-prop-in-an-open-layout-shot) for supported edits, backups and recovery. Sending from **Review Shot Changes…** remains paused.
+1. **Once per installation** open **Kits → LWO Link → Send to Layout…** and click **Copy Layout Setup**. Paste into **Utilities → Command Input** in Layout and press Return. If **Operandi Connect** from preview 0.3.2 already works, skip this step.
+2. **Once per shot** select the prop in Layout and run **Operandi Connect**. Select the linked mesh in Operandi and choose **Send to Layout…**. Check the displayed shot and prop. If the panel was already open, click **Check Connection**.
+3. **After each edit** finish the tool and click **Update Layout**. Wait for confirmation before saving or editing again.
+
+Use the [artist walkthrough](kits/lwo_link/README.md#update-one-prop-in-an-open-layout-shot) for supported edits, backups and recovery. Sending from **Review Shot Changes…** remains paused.
 
 ### Start with an existing Layout shot
 
