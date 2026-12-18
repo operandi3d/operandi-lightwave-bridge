@@ -42,11 +42,18 @@ def scene_name(lw):
     return os.path.realpath(value) if os.path.isabs(value) else value
 
 
+class _UnverifiedContentDirectory(ValueError):
+    """The SDK or serialized path cannot identify an existing local directory."""
+
+
 def _content_path(value):
     if isinstance(value, bytes):
-        value = value.decode("utf-8")
+        try:
+            value = value.decode("utf-8")
+        except UnicodeError:
+            raise _UnverifiedContentDirectory("Cannot verify Layout's content directory")
     if not isinstance(value, type(u"")):
-        raise ValueError("Cannot verify Layout's content directory")
+        raise _UnverifiedContentDirectory("Cannot verify Layout's content directory")
     value = value.replace("\\", "/")
     if value.startswith('"') and value.endswith('"'):
         value = value[1:-1]
@@ -54,10 +61,10 @@ def _content_path(value):
         value = "/" + value[1:]
     if (not os.path.isabs(value) or value.startswith("//") or '"' in value
             or any(ord(char) < 32 or ord(char) == 127 for char in value)):
-        raise ValueError("Cannot verify Layout's content directory")
+        raise _UnverifiedContentDirectory("Cannot verify Layout's content directory")
     directory = os.path.normcase(os.path.realpath(value))
     if not os.path.isdir(directory):
-        raise ValueError("Layout's content directory does not exist")
+        raise _UnverifiedContentDirectory("Layout's content directory does not exist")
     return directory
 
 
@@ -72,7 +79,7 @@ def content_directory(lw):
             path = getter()(key)
         return _content_path(path)
     except (AttributeError, TypeError, UnicodeError):
-        raise ValueError("Cannot verify Layout's content directory")
+        raise _UnverifiedContentDirectory("Cannot verify Layout's content directory")
 
 
 def objects(lw):
@@ -776,8 +783,17 @@ class Addition(object):
         fresh_native = not self.prior and self.scene in ("", "(unnamed)")
         if fresh_native and not _pristine_default(before, self.poses):
             raise ValueError("Save and reopen this non-default empty Untitled Layout scene before sending to preserve its camera")
-        fresh_content = content_directory(self.lw) if fresh_native and content is None else content
-        if fresh_content is not None:
+        fresh_content = content
+        if fresh_native and placement is None:
+            try:
+                fresh_content = content_directory(self.lw)
+                _content_rows(before, fresh_content)
+            except _UnverifiedContentDirectory:
+                # LoadObject does not import a scene's content settings. If
+                # its existing content directory is relative or unavailable,
+                # keep every serialized content row under exact comparison.
+                fresh_content = None
+        elif fresh_content is not None:
             _content_rows(before, fresh_content)
         authorize()
         if wire.read(self.model) != staged or objects(self.lw) != self.prior:

@@ -330,6 +330,43 @@ class DirectApplyTests(unittest.TestCase):
         compare = direct._compare_framed_camera(original, verified, self.lw.camera_position)
         self.assertEqual(direct.check_addition(original, compare, str(self.stage), str(self.root)), target)
 
+    def test_fresh_identity_preserves_unverified_content_directory_row_exactly(self):
+        for getter_unavailable in (False, True):
+            with self.subTest(getter_unavailable=getter_unavailable), tempfile.TemporaryDirectory() as folder:
+                stage = Path(folder) / "model.lwo"
+                stage.write_bytes(self.stage.read_bytes())
+                lw = NativeDefaultLayout(folder)
+                row = b"ContentDir Relative Content Directory\n"
+                lw.default += row
+                if getter_unavailable:
+                    lw.LWDirInfoFunc = None
+                change = direct.Addition(lw, folder, lambda: True)
+                target, _, _ = change.apply(stage.read_bytes(), self.approve)
+                self.assertEqual(target, "10000001")
+                self.assertIn(row, (Path(folder) / "before.lws").read_bytes())
+                self.assertIn(row, (Path(folder) / "verified.lws").read_bytes())
+                self.assertEqual(lw.loads, 1)
+
+    def test_fresh_identity_never_normalizes_an_unverified_added_content_row(self):
+        self.lw = NativeDefaultLayout(self.root)
+        self.lw.LWDirInfoFunc = None
+        self.lw.materialize_content = True
+        with self.assertRaisesRegex(apply.RestoreError, "changed existing scene data"):
+            self.addition().apply(self.stage.read_bytes(), self.approve)
+        self.assertEqual(self.lw.loads, 1)
+        self.assertFalse((self.root / "verified.lws").exists())
+        self.assertTrue((self.root / "before.lws").exists())
+
+    def test_fresh_identity_known_content_mismatch_refuses_before_load(self):
+        self.lw = NativeDefaultLayout(self.root)
+        other = self.root / "other"
+        other.mkdir()
+        self.lw.default += b"ContentDir " + str(other).encode() + b"\n"
+        with self.assertRaisesRegex(ValueError, "Scene copy disagrees.*content directory"):
+            self.addition().apply(self.stage.read_bytes(), self.approve)
+        self.assertEqual(self.lw.loads, 0)
+        self.assertEqual(self.authorized, 0)
+
     def test_authored_empty_untitled_camera_or_light_refuses_before_load(self):
         for authored in ("camera", "light"):
             with self.subTest(authored=authored), tempfile.TemporaryDirectory() as folder:
