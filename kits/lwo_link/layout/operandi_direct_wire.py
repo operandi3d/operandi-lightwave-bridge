@@ -1,0 +1,566 @@
+"""Authenticated local first-send transport, shared by Layout and the kit.
+
+This protocol has no command or destination path supplied by a caller. The
+companion derives all paths from a random ticket in a private inbox. The
+one-time credential is provisioned by an explicit kit setup action. This is
+an intra-user trust boundary: software with access to the user's private
+files already has the same authority as the kit.
+"""
+from __future__ import absolute_import
+
+from contextlib import contextmanager
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import time
+
+import operandi_wire as wire
+
+VERSION = 1
+IDENTITY = ("session", "generation", "scene", "pid", "start")
+_KEY_BYTES = 32
+_MAX_LABEL = 1024
+_SECRET = "trust.key"
+_SELF_START = {}
+_TARGET = re.compile(r"^1[0-9a-f]{7}\Z")
+_SHA = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _private_directory(name):
+    if not os.path.lexists(name):
+        try:
+            os.mkdir(name, 0o700)
+        except OSError:
+            if not os.path.isdir(name):
+                raise
+    info = os.lstat(name)
+    if (not stat.S_ISDIR(info.st_mode) or os.path.islink(name)
+            or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise ValueError("Use a private local Layout inbox")
+    return name
+
+
+def root():
+    return _private_directory(os.path.join(wire.inbox(), "direct-v1"))
+
+
+def ticket_dir(ticket):
+    """Return the durable, private workspace of an existing random ticket."""
+    name = os.path.join(root(), wire.token(ticket))
+    if not os.path.isdir(name):
+        raise ValueError("The Layout transfer workspace is missing")
+    return _private_directory(name)
+
+
+def _file(ticket, name):
+    return os.path.join(ticket_dir(ticket), name)
+
+
+def _slot(session, action):
+    return os.path.join(root(), wire.token(session) + "." + action)
+
+
+def _secret():
+    name = os.path.join(root(), _SECRET)
+    if not os.path.isfile(name) or os.path.islink(name):
+        raise ValueError("Set up Send to Layout once before connecting")
+    info = os.lstat(name)
+    if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("The Layout connection credential is not private")
+    secret = wire.read(name, _KEY_BYTES)
+    if len(secret) != _KEY_BYTES:
+        raise ValueError("Invalid Layout connection credential")
+    return secret
+
+
+def initialize():
+    """Provision trust on explicit setup, without rotating another session's key."""
+    name = os.path.join(root(), _SECRET)
+    if not os.path.lexists(name):
+        try:
+            wire.publish(name, os.urandom(_KEY_BYTES))
+        except (ValueError, OSError):
+            if not os.path.lexists(name):
+                raise
+    _secret()
+
+
+def mark_enabled():
+    """Record that the explicitly configured companion actually started."""
+    name = os.path.join(root(), "enabled.json")
+    if not os.path.lexists(name):
+        wire.message(name, _signed("enabled", {}))
+    _read(name, "enabled")
+
+
+def mark_disabled():
+    """Explicitly opt out of startup delivery, preserving credentials and evidence."""
+    name = os.path.join(root(), "enabled.json")
+    if os.path.lexists(name):
+        _read(name, "enabled")
+        os.remove(name)
+
+
+def enabled():
+    name = os.path.join(root(), "enabled.json")
+    if not os.path.lexists(name):
+        return False
+    _read(name, "enabled")
+    return True
+
+
+def _canonical(record):
+    return json.dumps(record, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def _signed(kind, fields):
+    data = dict(fields, version=VERSION, kind=kind)
+    data["mac"] = hmac.new(_secret(), _canonical(data), hashlib.sha256).hexdigest()
+    return data
+
+
+def _verify(record, kind):
+    if not isinstance(record, dict) or record.get("kind") != kind or record.get("version") != VERSION:
+        raise ValueError("Unexpected Layout transfer record")
+    fields = dict(record)
+    supplied = fields.pop("mac", None)
+    if not isinstance(supplied, (str, type(u""))) or len(supplied) != 64:
+        raise ValueError("Missing Layout transfer authentication")
+    expected = hmac.new(_secret(), _canonical(fields), hashlib.sha256).hexdigest()
+    # Python 2's compare_digest accepts bytes rather than decoded JSON unicode.
+    if not hmac.compare_digest(supplied.encode("ascii"), expected.encode("ascii")):
+        raise ValueError("Layout transfer authentication failed")
+    return record
+
+
+def _read(name, kind):
+    return _verify(wire.load(name), kind)
+
+
+def _replace(name, record):
+    """Atomically refresh an advertisement in the same private directory."""
+    if os.path.islink(name):
+        raise ValueError("Layout advertisement was redirected")
+    raw = _canonical(record)
+    if len(raw) > wire.MAX_MESSAGE:
+        raise ValueError("Layout advertisement is too large")
+    temp = tempfile.NamedTemporaryFile(dir=root(), prefix=".ad-", delete=False)
+    try:
+        with temp:
+            temp.write(raw)
+            temp.flush()
+            os.fsync(temp.fileno())
+        # Only macOS has interactive approval. Windows supports pure wire tests.
+        replace = getattr(os, "replace", os.rename)
+        replace(temp.name, name)
+    finally:
+        if os.path.exists(temp.name):
+            os.remove(temp.name)
+
+
+def process_start(pid):
+    """Same-user Darwin process identity, with PID reuse checked by start time."""
+    if not isinstance(pid, int) or pid <= 0:
+        raise ValueError("Invalid Layout process identifier")
+    if os.name == "nt":
+        # Windows live sends are disabled until independent desktop testing.
+        if pid != os.getpid():
+            return None
+        return "local-test-process"
+    if pid == os.getpid() and pid in _SELF_START:
+        return _SELF_START[pid]
+    environment = dict(os.environ, LC_ALL="C")
+    try:
+        stamp = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                                        env=environment).decode("ascii").strip() or None
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return None
+    if pid == os.getpid() and stamp:
+        _SELF_START[pid] = stamp
+    return stamp
+
+
+def _identity(card):
+    return tuple(card[k] for k in IDENTITY)
+
+
+def _alive(card):
+    return process_start(card["pid"]) == card["start"]
+
+
+def _fresh(card):
+    return -1 <= time.time() - card["seen"] <= wire.STALE
+
+
+def advertise(session, generation, scene):
+    """Publish the identity of the current scene generation on the UI thread."""
+    wire.token(session)
+    wire.token(generation)
+    if (not isinstance(scene, (str, type(u""))) or not scene or len(scene) > _MAX_LABEL
+            or any(ord(char) < 32 for char in scene)):
+        raise ValueError("Invalid Layout scene label")
+    pid = os.getpid()
+    start = process_start(pid)
+    if not start:
+        raise ValueError("Cannot identify the Layout process")
+    card = _signed("offer", dict(session=session, generation=generation, scene=scene,
+                                 pid=pid, start=start, seen=time.time()))
+    _replace(_slot(session, "direct"), card)
+    return card
+
+
+def _current(offer, fresh=True):
+    _verify(offer, "offer")
+    card = _read(_slot(offer["session"], "direct"), "offer")
+    if (_identity(card) != _identity(offer) or not _alive(card)
+            or fresh and not _fresh(card)):
+        raise ValueError("The Layout window or scene changed. Check the destination again")
+    return card
+
+
+def running_offers():
+    """Include live but stale sessions, so a timed-out companion cannot redirect a send."""
+    records = []
+    for name in os.listdir(root()):
+        if not name.endswith(".direct") or not wire.TOKEN.match(name[:-7]):
+            continue
+        try:
+            card = _read(os.path.join(root(), name), "offer")
+            if card["session"] == name[:-7] and _alive(card):
+                records.append(card)
+        except (KeyError, TypeError, IOError, OSError, ValueError):
+            continue
+    return records
+
+
+def offers():
+    return [offer for offer in running_offers() if _fresh(offer)]
+
+
+def withdraw(session):
+    name = _slot(session, "direct")
+    if os.path.lexists(name):
+        card = _read(name, "offer")
+        if card["pid"] != os.getpid() or not _alive(card):
+            raise ValueError("Only the advertising process can withdraw its Layout window")
+        os.remove(name)
+
+
+def _new(offer, action, fields):
+    card = _current(offer)
+    slot = _slot(card["session"], "direct-" + action)
+    if os.path.lexists(slot):
+        raise ValueError("A Layout transfer is pending. Check its result before sending again")
+    ticket = wire.new_id()
+    os.mkdir(os.path.join(root(), ticket), 0o700)
+    request = _signed("request", dict(fields, action=action, ticket=ticket,
+                                      sent=time.time(), **{key: card[key] for key in IDENTITY}))
+    wire.message(_file(ticket, "request.json"), request)
+    return request, slot
+
+
+def new_request(offer, model_bytes, client=None):
+    if not model_bytes or len(model_bytes) > wire.MAX_MODEL:
+        raise ValueError("Model is empty or too large for Send to Layout")
+    request, slot = _new(offer, "request", dict(sha=wire.digest(model_bytes), client=client or {}))
+    wire.publish(_file(request["ticket"], "model.lwo"), model_bytes)
+    wire.message(slot, request)
+    return request
+
+
+def _original(request):
+    _verify(request, "request")
+    if _read(_file(request["ticket"], "request.json"), "request") != request:
+        raise ValueError("The Layout request changed")
+    return request
+
+
+def _reviewed_original(original):
+    """A different destination may only observe an addition that cannot still run."""
+    original_ad = _slot(original["session"], "direct")
+    if os.path.lexists(original_ad):
+        card = _read(original_ad, "offer")
+        if _identity(card) == _identity(original) and _alive(card):
+            raise ValueError("The original Layout scene generation is still active")
+    result = receipt(original)
+    if result is not None and result.get("status") == "refused":
+        raise ValueError("The original Layout addition was refused")
+    if (result is None or result.get("status") != "added") and time.time() - original["sent"] <= wire.EXPIRY:
+        raise ValueError("The original Layout request has not expired")
+    try:
+        with claim(original):
+            model, shot = revision_paths(original["ticket"], "")
+            if wire.digest(wire.read(model)) != original["sha"]:
+                raise ValueError("The original staged Layout model changed")
+            verified = wire.read(shot)
+            if result is not None and result.get("status") == "added":
+                if result.get("model_sha") != original["sha"] or result.get("shot_sha") != wire.digest(verified):
+                    raise ValueError("The verified Layout addition differs from its original receipt")
+    except (IOError, OSError) as error:
+        raise ValueError("Cannot verify the original Layout claim or evidence: %s" % error)
+
+
+def _check_original(request, prove=True):
+    original = _original(_read(_file(request["original"], "request.json"), "request"))
+    if original["action"] != "request":
+        raise ValueError("The original Layout request is not a model addition")
+    if _identity(original) != _identity(request):
+        if request.get("reviewed") is not True:
+            raise ValueError("The original Layout request is for a different scene")
+        if prove:
+            _reviewed_original(original)
+    return original
+
+
+def review_allowed(offer, original):
+    """Validate a candidate for explicit reconciliation without sending a request."""
+    _original(original)
+    if original["action"] != "request":
+        raise ValueError("The original Layout request is not a model addition")
+    card = _current(offer)
+    if _identity(card) != _identity(original):
+        _reviewed_original(original)
+    return True
+
+
+def new_check(offer, original, reviewed=False):
+    _original(original)
+    if original["action"] != "request":
+        raise ValueError("The original Layout request is not a model addition")
+    if _identity(offer) != _identity(original):
+        if reviewed is not True:
+            raise ValueError("The original Layout scene changed. Explicitly review the destination")
+        review_allowed(offer, original)
+    request, slot = _new(offer, "check", dict(original=original["ticket"], reviewed=reviewed is True))
+    wire.message(slot, request)
+    return request
+
+
+def revision_paths(original_ticket, revision):
+    """Only the original staged model and its private verified revisions are adoptable."""
+    if revision in ("", None):
+        return _file(original_ticket, "model.lwo"), _file(original_ticket, "verified.lws")
+    revision = wire.token(revision)
+    return (_file(original_ticket, "model-op-" + revision + ".lwo"),
+            _file(original_ticket, "verified-op-" + revision + ".lws"))
+
+
+def _adopt_inputs(original, revision, target, model_sha, shot_sha):
+    if (not isinstance(target, (str, type(u""))) or not _TARGET.match(target)
+            or not isinstance(model_sha, (str, type(u""))) or not _SHA.match(model_sha)
+            or not isinstance(shot_sha, (str, type(u""))) or not _SHA.match(shot_sha)):
+        raise ValueError("Invalid private Layout revision proof")
+    original = wire.token(original)
+    completed = _completed().get(original)
+    if completed is None:
+        raise ValueError("The original Layout addition is not verified")
+    _, result = completed
+    if result.get("target") != target:
+        raise ValueError("The Layout item differs from the original verified target")
+    if revision in ("", None) and (result.get("model_sha") != model_sha
+                                   or result.get("shot_sha") != shot_sha):
+        raise ValueError("The original Layout model or shot differs from its verified receipt")
+    model, shot = revision_paths(original, revision)
+    if wire.digest(wire.read(model)) != model_sha or wire.digest(wire.read(shot)) != shot_sha:
+        raise ValueError("The private Layout revision changed")
+
+
+def new_adopt(offer, original_ticket, revision, target, model_sha, shot_sha):
+    """Ask a reviewed window to recheck the private linked item after a restart."""
+    revision = "" if revision is None else revision
+    _adopt_inputs(original_ticket, revision, target, model_sha, shot_sha)
+    request, slot = _new(offer, "adopt", dict(original=original_ticket, revision=revision,
+                                             target=target, model_sha=model_sha, shot_sha=shot_sha))
+    wire.message(slot, request)
+    return request
+
+
+def authorize(request, offer):
+    """Check immediately before mutation, and again before accepting readback."""
+    _original(request)
+    card = _current(offer)
+    wire.check_deadline(request)
+    if _identity(request) != _identity(card):
+        raise ValueError("This request was addressed to another Layout scene")
+    if os.path.lexists(_file(request["ticket"], "cancel.json")):
+        raise ValueError("The Layout transfer was cancelled")
+    if _read(_slot(card["session"], "direct-" + request["action"]), "request") != request:
+        raise ValueError("The Layout request is no longer pending")
+    if request["action"] == "check":
+        _check_original(request)
+    elif request["action"] == "adopt":
+        _adopt_inputs(request["original"], request["revision"], request["target"],
+                      request["model_sha"], request["shot_sha"])
+
+
+def _receive(offer, action):
+    name = _slot(offer["session"], "direct-" + action)
+    if not os.path.lexists(name):
+        return None
+    request = _read(name, "request")
+    if request["action"] != action:
+        raise ValueError("Unexpected Layout request type")
+    claimed = _file(request["ticket"], "claimed.json")
+    if os.path.lexists(claimed):
+        return None
+    authorize(request, offer)
+    wire.message(claimed, _signed("claim", dict(ticket=request["ticket"])))
+    return request
+
+
+def receive(offer):
+    request = _receive(offer, "request")
+    if request is None:
+        return None
+    try:
+        data = wire.read(_file(request["ticket"], "model.lwo"))
+        if wire.digest(data) != request["sha"]:
+            raise ValueError("The staged Layout model changed")
+    except (IOError, OSError, ValueError) as error:
+        # The authenticated claim was made before reading the staged mesh.
+        # This is a proven refusal, and no companion mutation can follow.
+        with claim(request):
+            reply(request, "refused", reason="Staged Layout model rejected: %s" % error)
+        return None
+    return request, data
+
+
+def receive_check(offer):
+    request = _receive(offer, "check")
+    if request is None:
+        return None
+    return request, _check_original(request, prove=False)
+
+
+def _pending_recheck(offer, action):
+    card = _current(offer)
+    slot = _slot(card["session"], "direct-" + action)
+    if not os.path.lexists(slot):
+        return None
+    request = _original(_read(slot, "request"))
+    if request["action"] != action or request["session"] != card["session"]:
+        raise ValueError("Unexpected pending Layout recheck")
+    return request
+
+
+def pending_check(offer):
+    """Find an earlier read-only verification for this session, even after expiry."""
+    request = _pending_recheck(offer, "check")
+    if request is not None:
+        _check_original(request, prove=False)
+    return request
+
+
+def pending_adopt(offer):
+    """Find an earlier read-only recheck for this session, even after expiry."""
+    return _pending_recheck(offer, "adopt")
+
+
+def receive_adopt(offer):
+    """Claim one authenticated explicit recheck; no model or path is received."""
+    return _receive(offer, "adopt")
+
+
+@contextmanager
+def claim(request):
+    """Hold the unique claim lock during the entire companion transaction."""
+    name = _file(request["ticket"], "claimed.json")
+    if _read(name, "claim")["ticket"] != request["ticket"]:
+        raise ValueError("The Layout request claim changed")
+    with open(name, "r+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def reply(request, status, **fields):
+    _original(request)
+    result = _signed("receipt", dict(fields, status=status, request_mac=request["mac"],
+                                     ticket=request["ticket"]))
+    wire.message(_file(request["ticket"], "receipt.json"), result)
+    return result
+
+
+def receipt(request):
+    _original(request)
+    name = _file(request["ticket"], "receipt.json")
+    if not os.path.lexists(name):
+        return None
+    result = _read(name, "receipt")
+    if result["ticket"] != request["ticket"] or result["request_mac"] != request["mac"]:
+        raise ValueError("Layout returned a receipt for a different request")
+    return result
+
+
+def pending_requests():
+    requests = []
+    for name in os.listdir(root()):
+        if name.endswith(".direct-request") and wire.TOKEN.match(name[:-15]):
+            record = _read(os.path.join(root(), name), "request")
+            if record["session"] != name[:-15] or record["action"] != "request":
+                raise ValueError("Unexpected pending Layout request")
+            requests.append(_original(record))
+    return requests
+
+
+def _completed():
+    completed = {}
+    for name in os.listdir(root()):
+        if not wire.TOKEN.match(name) or not os.path.isdir(os.path.join(root(), name)):
+            continue
+        record_path = _file(name, "request.json")
+        if not os.path.lexists(record_path):
+            continue  # The client may have exited before creating a request.
+        record = _read(record_path, "request")
+        if record["ticket"] != name:
+            raise ValueError("The Layout transfer journal changed")
+        result = receipt(record)
+        if result is None:
+            continue
+        original = None
+        if record["action"] == "request" and result["status"] in ("added", "confirmed", "updated"):
+            original = record
+        elif record["action"] == "check" and result["status"] == "confirmed":
+            original = _check_original(record, prove=False)
+        if original is not None:
+            ticket = original["ticket"]
+            if ticket in completed:
+                previous = completed[ticket][1]
+                if any(previous.get(key) != result.get(key) for key in ("target", "model_sha", "shot_sha")):
+                    raise ValueError("Layout addition receipts disagree on the verified revision")
+            completed[ticket] = (original, result)
+    return completed
+
+
+def completed_requests():
+    """The immutable history survives releasing a slot and native Undo."""
+    return [record for record, result in _completed().values()]
+
+
+def cancel(request):
+    """True proves no command was authorized. A claimed send needs reconciliation."""
+    _original(request)
+    name = _file(request["ticket"], "cancel.json")
+    if not os.path.lexists(name):
+        wire.message(name, _signed("cancel", dict(ticket=request["ticket"])))
+    return not os.path.lexists(_file(request["ticket"], "claimed.json"))
+
+
+def finish(request):
+    """Release the authenticated slot after explicit confirmation or cancellation."""
+    _original(request)
+    slot = _slot(request["session"], "direct-" + request["action"])
+    if os.path.lexists(slot):
+        if _read(slot, "request") != request:
+            raise ValueError("A different Layout transfer is pending")
+        os.remove(slot)

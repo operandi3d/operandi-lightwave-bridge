@@ -1,6 +1,7 @@
 """One explicit Mac setup action, never touching the system clipboard in tests."""
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ class SetupTests(unittest.TestCase):
     def test_menu_and_new_scene_open_one_panel(self):
         import tomllib
         manifest = tomllib.loads((KIT.parent / "kit.toml").read_text(encoding="utf8"))
-        self.assertEqual(manifest["permissions"]["programs"], ["pbcopy"])
+        self.assertEqual(manifest["permissions"]["programs"], ["pbcopy", "ps", "LightWave Layout"])
         self.assertEqual(manifest["menu"][0]["command"], "lwo_link.show")
         commands = {c["name"]: c.get("args", []) for c in manifest["python"]["command"]}
         panels = {p["id"]: {b["label"]: b["command"] for b in p["button"]}
@@ -27,6 +28,7 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(commands[name], [])
             self.assertTrue(callable(getattr(lwo_link, name)))
         self.assertEqual(panels["live"]["Copy Layout Setup"], "lwo_link.copySetup")
+        self.assertEqual(panels["live"]["Send to Layout"], "lwo_link.link action:directSend")
         self.assertEqual(panels["newScene"]["Send to Layout…"], "lwo_link.show")
         self.assertIn("kit.lwo_link.newScene", panels["live"]["New Layout Scene…"])
 
@@ -71,3 +73,47 @@ class SetupTests(unittest.TestCase):
                         with self.assertRaisesRegex(setup.LinkError, "Add Plug-ins"):
                             setup.copy_setup()
             copy.assert_not_called()
+
+    def test_cold_start_has_a_fixed_application_and_private_new_scene(self):
+        app = self.installed("Layout.app")
+        contents = app / "Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        executable = contents / "MacOS/Layout"
+        executable.touch()
+        (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleVersion": "2025.0.5"}))
+        workspace = self.installed("Workspace")
+        with patch.object(sys, "platform", "darwin"), patch.object(setup, "LAYOUT_APP", app), \
+                patch.object(lwo_link.direct_send.direct_wire, "enabled", return_value=True), \
+                patch.object(lwo_link.direct_send.direct_wire, "root", return_value=str(workspace)), \
+                patch.object(lwo_link.direct_send.direct_wire, "offers") as offers, \
+                patch.object(setup, "running_layout", return_value=False) as running, \
+                patch.object(setup.time, "sleep"), \
+                patch.object(subprocess, "Popen") as start:
+            start.return_value.pid = 123
+            start.return_value.poll.return_value = None
+            def advertised():
+                scene = "Untitled" if offers.call_count == 1 else str(Path(start.call_args.args[0][-1]).resolve())
+                return [{"pid": 123, "scene": scene}]
+            offers.side_effect = advertised
+            accepted = setup.launch()
+            self.assertEqual(offers.call_count, 2)
+            self.assertNotEqual(accepted["scene"], "Untitled")
+            app_path, content_arg, scene_path = start.call_args.args[0]
+            self.assertEqual(app_path, str(executable))
+            self.assertEqual(Path(scene_path).parent.parent, workspace)
+            self.assertEqual(content_arg, "-d" + str(Path(scene_path).parent))
+            self.assertEqual(Path(scene_path).name, "New Layout Scene.lws")
+            self.assertEqual(Path(scene_path).read_bytes(), (setup.LAYOUT / "Starter.lws").read_bytes())
+            self.assertNotIn(b"LoadObject", Path(scene_path).read_bytes())
+            running.return_value = True
+            with self.assertRaisesRegex(setup.LinkError, "already running|is running"):
+                setup.launch()
+            self.assertEqual(start.call_count, 1)
+
+    def test_launch_requires_completed_setup(self):
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(lwo_link.direct_send.direct_wire, "enabled", return_value=False), \
+                patch.object(subprocess, "Popen") as start:
+            with self.assertRaisesRegex(setup.LinkError, "Copy Layout Setup"):
+                setup.launch()
+            start.assert_not_called()

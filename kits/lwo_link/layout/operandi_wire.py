@@ -121,6 +121,13 @@ def invite(key, shot, model, target, active, session):
                 shot_sha=digest(read(shot)), shot_id=_file_id(shot), model_id=_file_id(model))
 
 
+def private_invite(key, shot, model, target, label, session, generation):
+    """Pin a private verified scene copy to a live scene generation."""
+    card = invite(key, shot, model, target, shot, session)
+    card.update(direct=1, active=token(generation), active_name=label)
+    return card
+
+
 def matches(shot, model, target):
     now = time.time()
     wanted = (identity(shot), identity(model), target)

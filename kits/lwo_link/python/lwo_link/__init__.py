@@ -1,7 +1,7 @@
 """LWO Link kit: link mesh layers to an LWO3 object and move chosen
 channels between Operandi and Layout (object_link.py does the work)."""
 from .object_link import LinkError, run
-from . import layout_setup, new_scene, open_layout, review, sampled, sync
+from . import direct_send, layout_setup, new_scene, open_layout, review, sampled, sync
 
 KIT = "lwo_link"
 # Which panel shows an action's result on its status line.
@@ -25,14 +25,21 @@ def start(kit):
 def stop():
     new_scene.cancel()
     open_layout.cancel()
+    direct_send.cancel()
 
 
 def show():
-    """UIC-03, UIC-116. Show a destination, never submit or confirm an update."""
+    """UIC-03, UIC-116. Send a fresh prop or show its linked destination."""
     import operandi
     operandi.run("layout.window hash:kit.lwo_link.live open:true")
     try:
-        message = open_layout.preview(operandi)
+        if not any(item.get("selected") for item in operandi.items()):
+            raise LinkError("Select exactly one polygon mesh to send to Layout")
+        if direct_send.selected_is_new(operandi):
+            operandi.panel_set(open_layout.LIVE, "status", "Checking the Layout destination. Wait for confirmation.")
+            message = direct_send.run(operandi, "directSend", launch=layout_setup.launch)
+        else:
+            message = open_layout.preview(operandi)
     except (LinkError, operandi.CommandError, OSError) as error:
         # No connection yet is a normal first visit to the palette.
         message = str(error)
@@ -58,12 +65,19 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
     panel = "%s.%s" % (KIT, PANELS.get(action, "transfer"))
     if action in open_layout.ACTIONS and window not in ("", None):
         panel = KIT + ".live"
+    if action in ("directSend", "directConfirm", "directCancel", "directPair"):
+        panel = KIT + ".live"
     if action in LATER:
         message = "This part of LWO Link isn't in this kit version yet"
         operandi.panel_set(panel, "status", message)
         raise LinkError(message)
     try:
-        if action in open_layout.ACTIONS:
+        if action == "directPair":
+            message = direct_send.preview(operandi)
+        elif action in ("directSend", "directConfirm", "directCancel"):
+            operandi.panel_set(panel, "status", "Checking the Layout destination. Wait for confirmation.")
+            message = direct_send.run(operandi, action, window=window, launch=layout_setup.launch)
+        elif action in open_layout.ACTIONS:
             # UIC-116. A previous success must not look like this send's receipt.
             if action in ("openSend", "openRevert", "openConfirm"):
                 operandi.panel_set(panel, "status", "Checking the open Layout shot. "
