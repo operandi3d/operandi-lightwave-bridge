@@ -9,8 +9,13 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kits/lwo_link/layout"))
+import operandi_direct_scene as scene_source
 import operandi_direct_wire as direct
 import operandi_wire as wire
+
+
+PLACEMENT = (2.125, 1.25, 3.375, -0.438499548695476, -0.077085349371526,
+             0.27651307369075245, 0.8, 1.2, 1.5)
 
 
 class DirectWireTests(unittest.TestCase):
@@ -33,6 +38,110 @@ class DirectWireTests(unittest.TestCase):
         record = json.loads(name.read_text())
         record.update(changes)
         name.write_text(json.dumps(record))
+
+    def test_transformed_request_authenticates_both_canonical_staged_files(self):
+        offer = self.offer()
+        self.assertEqual(offer["scene_import"], 1)
+        request = direct.new_request(offer, self.model, placement=PLACEMENT)
+        self.assertEqual(request["placement"], list(PLACEMENT))
+        self.assertEqual(request["scene_import"], 1)
+        folder = Path(direct.ticket_dir(request["ticket"]))
+        raw = scene_source.scene_bytes(str(folder / "model.lwo"), PLACEMENT)
+        self.assertEqual((folder / "source.lws").read_bytes(), raw)
+        self.assertEqual(request["scene_sha"], wire.digest(raw))
+        self.assertEqual(direct.source_scene(request), raw)
+        self.assertEqual(Path(direct.source_scene_path(request)), folder / "source.lws")
+        self.assertEqual(direct.receive(offer), (request, self.model))
+        with direct.claim(request):
+            direct.authorize(request, offer)
+            self.assertEqual(direct.source_scene(request), raw)
+            self.assertIsNone(direct.receive(offer))
+
+    def test_source_scene_is_only_one_root_object_and_nine_static_keys(self):
+        model = str(self.inbox / "New Prop.lwo")
+        raw = scene_source.scene_bytes(model, PLACEMENT).decode("ascii")
+        lines = raw.splitlines()
+        self.assertEqual(lines[:2], ["LWSC", "8"])
+        self.assertEqual([line for line in lines if line.startswith("LoadObjectLayer ")],
+                         ["LoadObjectLayer 1 10000000 " + model.replace("\\", "/")])
+        self.assertEqual([line for line in lines if line.startswith("Channel ")],
+                         ["Channel " + str(index) for index in range(9)])
+        key_rows = [line.split() for line in lines if line.startswith("  Key ")]
+        self.assertEqual([float(row[1]) for row in key_rows], list(PLACEMENT))
+        self.assertTrue(all(row[2:] == ["0"] * 8 for row in key_rows))
+        self.assertIn("RotationOrder 3", lines)
+        self.assertIn("PivotPosition 0 0 0", lines)
+        self.assertNotIn("AddCamera", raw)
+        self.assertNotIn("Plugin", raw)
+        for path in ("relative.lwo", model + "\nAddCamera 30000000", model[:-4] + ".lws",
+                     str(self.inbox) + "/../outside.lwo", "//untrusted/prop.lwo"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "simple local"):
+                scene_source.scene_bytes(path, PLACEMENT)
+
+    def test_invalid_placements_decline_before_staging(self):
+        offer = self.offer()
+        for placement in (PLACEMENT[:8], PLACEMENT + (1,), "123456789", (True,) + PLACEMENT[1:],
+                          (float("nan"),) + PLACEMENT[1:], (float("inf"),) + PLACEMENT[1:],
+                          (10 ** 1000,) + PLACEMENT[1:], ("1",) + PLACEMENT[1:],
+                          PLACEMENT[:6] + (0, 1, 1), PLACEMENT[:6] + (1, -1, 1)):
+            with self.subTest(placement=str(placement)[:70]), self.assertRaises(ValueError):
+                direct.new_request(offer, self.model, placement=placement)
+        self.assertEqual(direct.pending_requests(), [])
+        self.assertFalse(any(Path(direct.root(), name).is_dir() for name in os.listdir(direct.root())))
+
+    def test_legacy_offer_and_capability_downgrade_refuse_transformed_requests(self):
+        direct.initialize()
+        legacy = direct.advertise(self.session, self.generation, "Untitled", scene_import=False)
+        self.assertNotIn("scene_import", legacy)
+        with self.assertRaisesRegex(ValueError, "cannot import transformed"):
+            direct.new_request(legacy, self.model, placement=PLACEMENT)
+        self.assertEqual(direct.pending_requests(), [])
+        plain = direct.new_request(legacy, self.model)
+        self.assertNotIn("placement", plain)
+        self.assertNotIn("scene_sha", plain)
+        self.assertIsNone(direct.source_scene(plain))
+        self.assertTrue(direct.cancel(plain))
+        direct.finish(plain)
+        modern = self.offer()
+        transformed = direct.new_request(modern, self.model, placement=PLACEMENT)
+        downgraded = direct.advertise(self.session, self.generation, "Untitled", scene_import=False)
+        with self.assertRaisesRegex(ValueError, "no longer import transformed"):
+            direct.receive(downgraded)
+        self.assertTrue(direct.cancel(transformed))
+        direct.finish(transformed)
+
+    def test_missing_or_changed_source_scene_receives_signed_refusal(self):
+        offer = self.offer()
+        for missing in (False, True):
+            request = direct.new_request(offer, self.model, placement=PLACEMENT)
+            source = Path(direct.source_scene_path(request))
+            if missing:
+                source.unlink()
+            else:
+                source.write_bytes(b"tampered source scene")
+            self.assertIsNone(direct.receive(offer))
+            self.assertEqual(direct.receipt(request)["status"], "refused")
+            self.assertIn("Staged Layout scene rejected", direct.receipt(request)["reason"])
+            self.assertIsNone(direct.receive(offer))
+            self.assertFalse(direct.cancel(request))
+            direct.finish(request)
+        self.assertEqual(direct.pending_requests(), [])
+
+    def test_noncanonical_source_scene_is_refused_even_with_consistent_signature_and_hash(self):
+        offer = self.offer()
+        request = direct.new_request(offer, self.model, placement=PLACEMENT)
+        folder = Path(direct.ticket_dir(request["ticket"]))
+        staged = direct.source_scene(request) + b"AddCamera 30000000\n"
+        (folder / "source.lws").write_bytes(staged)
+        fields = dict(request, scene_sha=wire.digest(staged))
+        fields.pop("mac")
+        malicious = direct._signed("request", fields)
+        for path in (folder / "request.json", Path(direct._slot(self.session, "direct-request"))):
+            path.unlink()
+            wire.message(str(path), malicious)
+        self.assertIsNone(direct.receive(offer))
+        self.assertEqual(direct.receipt(malicious)["status"], "refused")
+        self.assertIn("source scene changed", direct.receipt(malicious)["reason"])
 
     def test_setup_is_explicit_and_credential_is_stable(self):
         self.assertFalse(direct.enabled())

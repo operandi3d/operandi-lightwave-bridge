@@ -8,6 +8,7 @@ except ImportError:
     from _thread import get_ident
 
 import operandi_direct_apply as addition
+import operandi_apply as apply
 import operandi_direct_adopt as adopt
 import operandi_direct_wire as wire
 import operandi_pulse as pulse
@@ -26,8 +27,20 @@ class DirectListener(object):
         self.active = None
         self.offer = None
         self.boundaries = frozenset(getattr(lw, field) for field in (
-            "LWEVNT_NOTIFY_SCENE_CLEAR_STARTING", "LWEVNT_NOTIFY_SCENE_LOAD_STARTING",
-            "LWEVNT_NOTIFY_RENDER_STARTING"))
+            "LWEVNT_NOTIFY_SCENE_CLEAR_STARTING", "LWEVNT_NOTIFY_SCENE_CLEAR_COMPLETE",
+            "LWEVNT_NOTIFY_SCENE_LOAD_STARTING", "LWEVNT_NOTIFY_SCENE_LOAD_COMPLETE",
+            "LWEVNT_NOTIFY_RENDER_STARTING", "LWEVNT_NOTIFY_RENDER_COMPLETE"))
+        # Layout 2025.0.5 emits these three relevant notifications in order
+        # while its native one-object scene-element import is on the stack.
+        self.import_sequence = (lw.LWEVNT_NOTIFY_SCENE_LOAD_STARTING,
+                                lw.LWEVNT_NOTIFY_ITEM_ADDED,
+                                lw.LWEVNT_NOTIFY_SCENE_LOAD_COMPLETE)
+        self.import_boundaries = self.boundaries.union(getattr(lw, field) for field in (
+            "LWEVNT_NOTIFY_ITEM_ADDED", "LWEVNT_NOTIFY_ITEM_REMOVING",
+            "LWEVNT_NOTIFY_ITEM_REPARENTED", "LWEVNT_NOTIFY_SCENE_SAVE_STARTING",
+            "LWEVNT_NOTIFY_SCENE_SAVE_COMPLETE", "LWEVNT_NOTIFY_RENDER_FRAME_STARTING",
+            "LWEVNT_NOTIFY_RENDER_FRAME_COMPLETE"))
+        self.import_events = None
 
     def scene_name(self):
         return self.active if self.active else "Untitled"
@@ -53,11 +66,20 @@ class DirectListener(object):
     def notice(self, code):
         # Event callbacks can be reentrant. Only mark the boundary here;
         # publishing and commands run exclusively on the normal UI timer.
+        if self.import_events is not None and code in self.import_boundaries:
+            index = len(self.import_events)
+            if (self.invalidated or get_ident() != self.thread or index >= len(self.import_sequence)
+                    or code != self.import_sequence[index]):
+                self.invalidated = True
+            else:
+                self.import_events.append(code)
+            return
         if code in self.boundaries:
             self.invalidated = True
 
     def valid(self):
-        return (not self.closed and not self.invalidated and get_ident() == self.thread
+        return (not self.closed and not self.invalidated and self.import_events is None
+                and get_ident() == self.thread
                 and wire.enabled()
                 and not self.lw.LWSceneInfo().loadInProgress
                 and addition.scene_name(self.lw) == self.active)
@@ -73,20 +95,66 @@ class DirectListener(object):
             self.offer = wire.advertise(self.session, self.generation, self.scene_name())
 
     def _authorize(self, request):
-        if not self.valid():
+        if (not self.valid() or self.offer is None
+                or request["session"] != self.session or request["generation"] != self.generation):
             raise ValueError("The intended Layout scene changed")
         wire.authorize(request, self.offer)
+
+    def _import_scene(self, request, staged, change):
+        """One synchronous, authenticated native import; no other boundary is allowed."""
+        if not self.busy or self.import_events is not None or change.changed:
+            raise ValueError("The Layout scene import is not a new guarded addition")
+        self._authorize(request)
+        identity = (self.session, self.generation, self.active)
+        frame = change.frame
+        folder = wire.ticket_dir(request["ticket"])
+        if self.lw.LWInterfaceInfo().curTime != frame:
+            raise ValueError("The Layout frame changed before scene import")
+        # No Layout operation follows these final file checks before the
+        # import. A cancellation or expiry during a large model read still
+        # refuses before marking the command as attempted.
+        source = apply.source(wire.source_scene_path(request), ".lws")
+        if base.read(os.path.join(folder, "model.lwo")) != staged or base.digest(staged) != request["sha"]:
+            raise ValueError("The staged Layout model changed before scene import")
+        base.check_deadline(request)
+        if (self.invalidated or (self.session, self.generation, self.active) != identity
+                or os.path.lexists(os.path.join(folder, "cancel.json"))):
+            raise ValueError("The intended Layout scene changed or the transfer was cancelled")
+        self.import_events = []
+        change.changed = True
+        try:
+            apply.command(self.lw, "LoadElementsFromScene", "1 " + source)
+        except Exception:
+            self.invalidated = True
+            raise
+        finally:
+            events = tuple(self.import_events)
+            self.import_events = None
+        if (events != self.import_sequence or not self.valid()
+                or (self.session, self.generation, self.active) != identity
+                or self.lw.LWInterfaceInfo().curTime != frame):
+            self.invalidated = True
+            raise ValueError("Cannot verify the synchronous Layout scene import boundary")
 
     def _add(self, request, staged):
         folder = wire.ticket_dir(request["ticket"])
         with wire.claim(request):
             change = None
+            placement = request.get("placement")
             try:
                 change = addition.Addition(self.lw, folder, self.valid)
-                target, shot_sha, model_sha = change.apply(staged, lambda: self._authorize(request))
+                if placement is None:
+                    target, shot_sha, model_sha = change.apply(staged, lambda: self._authorize(request))
+                else:
+                    target, shot_sha, model_sha = change.apply(
+                        staged, lambda: self._authorize(request), placement=placement,
+                        import_scene=lambda: self._import_scene(request, staged, change))
+                    wire.source_scene(request)
                 self.on_added(change.after, change.model, target)
             except Exception as error:
                 status = "recovery" if change is not None and change.changed else "refused"
+                if placement is not None and status == "recovery":
+                    self.invalidated = True
                 wire.reply(request, status, reason=str(error))
                 return
             wire.reply(request, "added", target=target, shot_sha=shot_sha, model_sha=model_sha)
@@ -96,6 +164,7 @@ class DirectListener(object):
         with wire.claim(request):
             try:
                 self._authorize(request)
+                wire.source_scene(original)
                 model = os.path.join(folder, "model.lwo")
                 shot = os.path.join(folder, "verified.lws")
                 # The durable verified snapshot can prove the added identity
@@ -106,7 +175,9 @@ class DirectListener(object):
                         and match.group(6).decode("utf-8") == model]
                 if len(keys) != 1 or base.digest(base.read(model)) != original["sha"]:
                     raise ValueError("The verified addition evidence changed")
-                target, shot_sha, model_sha = addition.verify_current(self.lw, folder, keys[0], self.valid)
+                target, shot_sha, model_sha = addition.verify_current(
+                    self.lw, folder, keys[0], self.valid, placement=original.get("placement"))
+                wire.source_scene(original)
                 self._authorize(request)
                 self.on_added(shot, model, target)
             except Exception as error:

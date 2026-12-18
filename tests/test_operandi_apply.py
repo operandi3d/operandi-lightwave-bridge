@@ -20,7 +20,9 @@ _TICKET = "a" * 32
 class FakeLayout:
     """Selection and the last selected object are separate Layout state."""
 
-    LWI_OBJECT = 1
+    LWI_OBJECT, LWI_LIGHT, LWI_CAMERA, LWI_BONE = range(1, 5)
+    LWIP_W_POSITION, LWIP_ROTATION_ITEM, LWIP_SCALING, LWIP_PIVOT = range(4)
+    framesPerSecond, frameStart, frameEnd = 24, 0, 60
 
     def __init__(self, shot, prop):
         self.filename = str(shot)
@@ -39,6 +41,9 @@ class FakeLayout:
         self.on_select = lambda item: None
         self.target_dependency = b""
         self.undo_history = ["Camera.Position X=4.5"]
+        self.grid = "0.2"
+        self.auto_grid = False
+        self.damage_scene_on_select = False
 
     def LWSceneInfo(self):
         return self
@@ -58,13 +63,20 @@ class FakeLayout:
             self.paths = paths
 
         def filename(self, item):
-            return self.paths[item]
+            return self.paths.get(item)
 
     def first(self, kind, parent):
-        return _PROP
+        if kind == self.LWI_OBJECT:
+            return _PROP
+        if kind == self.LWI_CAMERA:
+            return _CAMERA
+        return None
 
     def next(self, item):
-        return None
+        return _PARENT if item == _PROP else None
+
+    def param(self, item, parameter, time):
+        return (float(self.camera_x), 0., 0.) if item == _CAMERA else (0., 0., 0.)
 
     def selected_items(self):
         return self.chosen[:]
@@ -81,7 +93,7 @@ class FakeLayout:
                 + b"AddNullObject 10000001 Prop Parent\n"
                 b"AddCamera 30000000\nCameraMotion\nChannel 0\n{ Envelope\n1\n"
                 b"Key " + self.camera_x + b" 0 0 0 0 0 0 0 0\nBehaviors 1 1\n}\n"
-                b"CurrentCamera 0\nCurrentObject " + current_object + b"\n")
+                b"CurrentCamera 0\nCurrentObject " + current_object + b"\nGridSize " + self.grid.encode() + b"\n")
 
     def command(self, line):
         action, _, argument = line.partition(" ")
@@ -94,6 +106,10 @@ class FakeLayout:
             self.chosen = [item]
             if item in (_PROP, _PARENT):
                 self.last_object = item
+            if item == _PROP and self.auto_grid:
+                self.grid = "0.5"
+            if item == _PROP and self.damage_scene_on_select:
+                self.camera_x = b"1.5"
         elif action == "SaveSceneCopy":
             raw = self.scene_copy()
             if self.corrupt_scene and self._is_updated():
@@ -123,6 +139,8 @@ class FakeLayout:
             if self.fail_once == action:
                 self.fail_once = None
                 return 0
+        elif action == "GridSize":
+            self.grid = argument
         elif action != "RefreshNow":
             raise AssertionError("Unexpected Layout command %r" % line)
         return 1
@@ -153,8 +171,8 @@ class ApplyTests(unittest.TestCase):
     def authorize(self):
         self.authorized += 1
 
-    def update(self, ticket=_TICKET, model=None):
-        return operandi_apply.Update(self.lw, str(self.shot), str(model or self.model), _TARGET, ticket)
+    def update(self, ticket=_TICKET, model=None, private=False):
+        return operandi_apply.Update(self.lw, str(self.shot), str(model or self.model), _TARGET, ticket, private=private)
 
     def assert_shot_preserved(self, model):
         self.assertEqual(self.lw.paths[_PROP], model)
@@ -259,6 +277,48 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse(Path(update.saved).exists())
         self.assertEqual(self.replacements(), [])
         self.assertNotIn(("RefreshNow", ""), self.lw.calls)
+
+    def test_private_probe_restores_grid_and_verifies_all_scene_rows(self):
+        self.lw.auto_grid = True
+        original = self.lw.scene_copy()
+        update = self.update(private=True)
+        update.verify_current()
+        self.assertEqual(self.lw.grid, "0.2")
+        self.assertEqual([float(arg) for action, arg in self.lw.calls if action == "GridSize"], [0.4, 0.2])
+        self.assertEqual(self.lw.scene_copy(), original)
+        self.assertEqual(self.replacements(), [])
+        self.assertFalse(Path(update.source_copy).exists())
+        self.assertFalse(Path(update.after[:-4] + "-checked.lws").exists())
+
+    def test_private_failed_probe_restores_grid(self):
+        self.lw.auto_grid = True
+        self.lw.mesh = _prop(native=True, corner=(0, 0, 0.5, 0.25))
+        with self.assertRaisesRegex(ValueError, "per-corner seams"):
+            self.update(private=True).verify_current()
+        self.assertEqual(self.lw.grid, "0.2")
+        self.assertEqual(self.lw.chosen, [_CAMERA])
+        self.assertEqual(self.lw.last_object, _PARENT)
+        self.assertEqual(self.replacements(), [])
+
+    def test_private_probe_refuses_if_selecting_changes_another_pose(self):
+        self.lw.auto_grid = True
+        self.lw.damage_scene_on_select = True
+        with self.assertRaisesRegex(ValueError, "pose changed"):
+            self.update(private=True).verify_current()
+        self.assertEqual(self.lw.grid, "0.2")
+        self.assertEqual(self.lw.chosen, [_CAMERA])
+        self.assertEqual(self.replacements(), [])
+
+    def test_private_cancel_restores_grid_before_replacement(self):
+        self.lw.auto_grid = True
+        def cancel():
+            raise ValueError("cancelled")
+        with self.assertRaisesRegex(ValueError, "cancelled"):
+            self.update(private=True).apply(self.staged, cancel)
+        self.assertEqual(self.lw.grid, "0.2")
+        self.assertEqual(self.lw.chosen, [_CAMERA])
+        self.assertEqual(self.lw.last_object, _PARENT)
+        self.assertEqual(self.replacements(), [])
 
     def test_verify_current_refuses_a_live_uv_edit_and_restores_selection(self):
         self.lw.mesh = _prop(native=True, corner=(0, 0, 0.5, 0.25))

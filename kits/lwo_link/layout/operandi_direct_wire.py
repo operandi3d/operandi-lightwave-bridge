@@ -20,6 +20,7 @@ import tempfile
 import time
 
 import operandi_wire as wire
+import operandi_direct_scene as scene_source
 
 VERSION = 1
 IDENTITY = ("session", "generation", "scene", "pid", "start")
@@ -198,7 +199,7 @@ def _fresh(card):
     return -1 <= time.time() - card["seen"] <= wire.STALE
 
 
-def advertise(session, generation, scene):
+def advertise(session, generation, scene, scene_import=True):
     """Publish the identity of the current scene generation on the UI thread."""
     wire.token(session)
     wire.token(generation)
@@ -209,8 +210,11 @@ def advertise(session, generation, scene):
     start = process_start(pid)
     if not start:
         raise ValueError("Cannot identify the Layout process")
-    card = _signed("offer", dict(session=session, generation=generation, scene=scene,
-                                 pid=pid, start=start, seen=time.time()))
+    fields = dict(session=session, generation=generation, scene=scene,
+                  pid=pid, start=start, seen=time.time())
+    if scene_import:
+        fields["scene_import"] = 1
+    card = _signed("offer", fields)
     _replace(_slot(session, "direct"), card)
     return card
 
@@ -252,24 +256,49 @@ def withdraw(session):
         os.remove(name)
 
 
-def _new(offer, action, fields):
+def _scene_capability(card):
+    value = card.get("scene_import")
+    return isinstance(value, int) and not isinstance(value, bool) and value == 1
+
+
+def _reserve(offer, action, transformed=False):
     card = _current(offer)
+    if transformed and not (_scene_capability(offer) and _scene_capability(card)):
+        raise ValueError("The verified Layout companion cannot import transformed props. Update the companion")
     slot = _slot(card["session"], "direct-" + action)
     if os.path.lexists(slot):
         raise ValueError("A Layout transfer is pending. Check its result before sending again")
     ticket = wire.new_id()
     os.mkdir(os.path.join(root(), ticket), 0o700)
+    return card, slot, ticket
+
+
+def _record(card, action, ticket, fields):
     request = _signed("request", dict(fields, action=action, ticket=ticket,
                                       sent=time.time(), **{key: card[key] for key in IDENTITY}))
     wire.message(_file(ticket, "request.json"), request)
-    return request, slot
+    return request
 
 
-def new_request(offer, model_bytes, client=None):
+def _new(offer, action, fields):
+    card, slot, ticket = _reserve(offer, action)
+    return _record(card, action, ticket, fields), slot
+
+
+def new_request(offer, model_bytes, client=None, placement=None):
     if not model_bytes or len(model_bytes) > wire.MAX_MODEL:
         raise ValueError("Model is empty or too large for Send to Layout")
-    request, slot = _new(offer, "request", dict(sha=wire.digest(model_bytes), client=client or {}))
-    wire.publish(_file(request["ticket"], "model.lwo"), model_bytes)
+    if placement is not None:
+        placement = scene_source.placement_values(placement)
+    card, slot, ticket = _reserve(offer, "request", transformed=placement is not None)
+    model_path = _file(ticket, "model.lwo")
+    fields = dict(sha=wire.digest(model_bytes), client=client or {})
+    if placement is not None:
+        staged_scene = scene_source.scene_bytes(model_path, placement)
+        fields.update(scene_import=1, placement=placement, scene_sha=wire.digest(staged_scene))
+        wire.publish(_file(ticket, "source.lws"), staged_scene)
+    wire.publish(model_path, model_bytes)
+    request = _record(card, "request", ticket, fields)
     wire.message(slot, request)
     return request
 
@@ -279,6 +308,30 @@ def _original(request):
     if _read(_file(request["ticket"], "request.json"), "request") != request:
         raise ValueError("The Layout request changed")
     return request
+
+
+def source_scene(request):
+    """Authenticate and reconstruct the immutable canonical source scene, if any."""
+    _original(request)
+    if request["action"] != "request":
+        raise ValueError("The Layout request is not a model addition")
+    has_scene = any(key in request for key in ("scene_import", "placement", "scene_sha"))
+    if not has_scene:
+        return None
+    if not _scene_capability(request) or "placement" not in request or "scene_sha" not in request:
+        raise ValueError("Invalid transformed Layout request")
+    ticket = request["ticket"]
+    expected = scene_source.scene_bytes(_file(ticket, "model.lwo"), request["placement"])
+    actual = wire.read(_file(ticket, "source.lws"), wire.MAX_MESSAGE)
+    if wire.digest(actual) != request["scene_sha"] or actual != expected:
+        raise ValueError("The staged Layout source scene changed")
+    return actual
+
+
+def source_scene_path(request):
+    if source_scene(request) is None:
+        raise ValueError("The Layout request has no transformed source scene")
+    return _file(request["ticket"], "source.lws")
 
 
 def _reviewed_original(original):
@@ -299,6 +352,7 @@ def _reviewed_original(original):
             if wire.digest(wire.read(model)) != original["sha"]:
                 raise ValueError("The original staged Layout model changed")
             verified = wire.read(shot)
+            source_scene(original)
             if result is not None and result.get("status") == "added":
                 if result.get("model_sha") != original["sha"] or result.get("shot_sha") != wire.digest(verified):
                     raise ValueError("The verified Layout addition differs from its original receipt")
@@ -392,6 +446,8 @@ def authorize(request, offer):
         raise ValueError("The Layout transfer was cancelled")
     if _read(_slot(card["session"], "direct-" + request["action"]), "request") != request:
         raise ValueError("The Layout request is no longer pending")
+    if request["action"] == "request" and _scene_capability(request) and not _scene_capability(card):
+        raise ValueError("The Layout companion can no longer import transformed props")
     if request["action"] == "check":
         _check_original(request)
     elif request["action"] == "adopt":
@@ -418,15 +474,18 @@ def receive(offer):
     request = _receive(offer, "request")
     if request is None:
         return None
+    label = "model"
     try:
         data = wire.read(_file(request["ticket"], "model.lwo"))
         if wire.digest(data) != request["sha"]:
             raise ValueError("The staged Layout model changed")
+        label = "scene"
+        source_scene(request)
     except (IOError, OSError, ValueError) as error:
         # The authenticated claim was made before reading the staged mesh.
         # This is a proven refusal, and no companion mutation can follow.
         with claim(request):
-            reply(request, "refused", reason="Staged Layout model rejected: %s" % error)
+            reply(request, "refused", reason="Staged Layout %s rejected: %s" % (label, error))
         return None
     return request, data
 

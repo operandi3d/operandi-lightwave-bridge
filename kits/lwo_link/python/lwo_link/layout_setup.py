@@ -13,7 +13,8 @@ LAYOUT = Path(__file__).resolve().parents[2] / "layout"
 PLUGIN = "OperandiOpen.py"
 FILES = (PLUGIN, "operandi_apply.py", "operandi_inbox.py", "operandi_live_mesh.py",
          "operandi_pulse.py", "operandi_shot_check.py", "operandi_wire.py",
-         "operandi_direct_wire.py", "operandi_direct_listener.py", "operandi_direct_apply.py",
+         "operandi_direct_wire.py", "operandi_direct_scene.py", "operandi_direct_listener.py",
+         "operandi_direct_apply.py",
          "operandi_direct_adopt.py", "Starter.lws")
 SAVED = "Open updates require Layout 2025.0.5 on Mac. Use Transfer Changes → Send to New Revision."
 LAYOUT_APP = Path("/Applications/LightWaveDigital/LightWave3D_2025.0.5/Layout.app")

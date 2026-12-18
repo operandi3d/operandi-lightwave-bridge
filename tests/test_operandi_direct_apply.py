@@ -10,11 +10,18 @@ import operandi_apply as apply
 
 
 OLD, NEW, CAMERA = 0x10000000, 0x10000001, 0x30000000
+# A28 independent native world export and actual Layout import exercise.
+PLACEMENT = (2.125, 1.25, 3.375, -0.438499548695476, -0.077085349371526,
+             0.27651307369075245, 0.8, 1.2, 1.4999999999999998)
+LOCAL_POINTS = ((0., 0., 0.), (1., 0., 0.), (0., .25, 0.), (0., 0., -.5))
+WORLD_POINTS = ((2.125, 1.25, 3.375), (2.8289384841918945, 1.4677536487579346, 3.6865346431732178),
+                (2.06028413772583, 1.5377469062805176, 3.320104028610004),
+                (2.442490577697754, 1.192243218421936, 2.697974177718405))
 
 
-def motion(position=(0., 0., 0.), pivot=(0., 0., 0.)):
+def motion(position=(0., 0., 0.), pivot=(0., 0., 0.), rotation=(0., 0., 0.), scale=(1., 1., 1.)):
     rows = [b"ObjectMotion\nNumChannels 9\n"]
-    for i, value in enumerate(position + (0., 0., 0., 1., 1., 1.)):
+    for i, value in enumerate(position + rotation + scale):
         rows.append(b"Channel %d\n{ Envelope\n  1\n  Key %.17g 0 0 0 0 0 0 0 0\n}\n" % (i, value))
     rows.extend((b"RotationOrder 3\nPivotPosition %.17g %.17g %.17g\nPivotRotation 0 0 0\n" % pivot,
                  b"Plugin PrimitiveHandler 1 MeshPrimitive\nEndPlugin\n\n"))
@@ -26,21 +33,32 @@ class FakeLayout:
     LWIP_POSITION, LWIP_W_POSITION, LWIP_ROTATION_ITEM, LWIP_SCALING, LWIP_PIVOT = range(5)
     framesPerSecond, frameStart, frameEnd = 24, 0, 60
 
+    LWMESHITER_POINT = 1
+
     class ObjectInfo:
-        def __init__(self, paths):
-            self.paths = paths
+        def __init__(self, layout):
+            self.layout = layout
 
         def filename(self, item):
-            return self.paths[item]
+            return self.layout.paths[item]
+
+        def layerLoaded(self, item):
+            return 0
+
+        def meshInfo(self, item, evaluated):
+            return self.layout
 
     def __init__(self, path=None, scene=""):
         self.paths = {OLD: str(path)} if path else {}
         self.live = {OLD: _prop(color=b"Artist's unsaved shader")} if path else {}
         self.filename = scene
+        self.content_dir = str(Path(path).parent) if path else str(Path.cwd())
         self.selected = CAMERA
         self.current = OLD if path else None
         self.curTime = 17 / 24.0
         self.grid = "0.2"
+        self.grid_calls = []
+        self.fail_grid_once = False
         self.camera = b"8"
         self.history = ["Camera position"]
         self.load_fails = False
@@ -53,6 +71,30 @@ class FakeLayout:
         self.live_position_override = None
         self.serialized_position_override = None
         self.serialized_pivot_override = None
+        self.placement = None
+        self.serialized_rotation_override = None
+        self.live_rotation_override = None
+        self.world_points = WORLD_POINTS
+
+    def createMeshIterator(self, kind):
+        return iter(range(1, len(LOCAL_POINTS) + 1))
+
+    def iterateMesh(self, iterator):
+        return next(iterator, None)
+
+    def destroyMeshIterator(self, iterator):
+        pass
+
+    def pntBasePos(self, identity):
+        return LOCAL_POINTS[identity - 1]
+
+    def pntOtherPos(self, identity):
+        return self.world_points[identity - 1]
+
+    def LWDirInfoFunc(self, key):
+        if key != "Content":
+            raise AssertionError(key)
+        return self.content_dir
 
     def LWInterfaceInfo(self):
         return self
@@ -64,7 +106,7 @@ class FakeLayout:
         return self
 
     def LWObjectInfo(self):
-        return self.ObjectInfo(self.paths)
+        return self.ObjectInfo(self)
 
     def selected_items(self):
         return [self.selected] if self.selected is not None else []
@@ -82,6 +124,13 @@ class FakeLayout:
     def param(self, item, parameter, time):
         if item == CAMERA:
             return (float(self.camera), 0., 0.)
+        if item == NEW and self.placement is not None:
+            if parameter == self.LWIP_SCALING:
+                return self.placement[6:]
+            if parameter == self.LWIP_ROTATION_ITEM:
+                return self.live_rotation_override or self.placement[3:6]
+            if parameter in (self.LWIP_POSITION, self.LWIP_W_POSITION):
+                return self.live_position_override or self.placement[:3]
         if parameter == self.LWIP_SCALING:
             return (1., 1., 1.)
         if parameter in (self.LWIP_POSITION, self.LWIP_W_POSITION, self.LWIP_PIVOT):
@@ -100,7 +149,12 @@ class FakeLayout:
             pivot = self.pivot(item)
             position = self.serialized_position_override if item == NEW and self.serialized_position_override is not None else pivot
             saved_pivot = self.serialized_pivot_override if item == NEW and self.serialized_pivot_override is not None else pivot
-            rows.append(motion(position, saved_pivot))
+            if item == NEW and self.placement is not None:
+                position = self.serialized_position_override or self.placement[:3]
+                rotation = self.serialized_rotation_override or self.placement[3:6]
+                rows.append(motion(position, saved_pivot, rotation, self.placement[6:]))
+            else:
+                rows.append(motion(position, saved_pivot))
         rows.extend((b"AddCamera 30000000\nCameraMotion\n{ Envelope\n  Key " + self.camera + b" 0 0 0 0 0 0 0 0\n}\n",
                      b"CurrentObject %d\n" % sorted(self.paths).index(self.current) if self.current else b"",
                      b"CurrentCamera 0\nGridSize " + self.grid.encode() + b"\n"))
@@ -133,6 +187,10 @@ class FakeLayout:
                 return 0
         elif action == "GridSize":
             self.grid = argument
+            self.grid_calls.append(argument)
+            if self.fail_grid_once:
+                self.fail_grid_once = False
+                return 0
         elif action != "RefreshNow":
             raise AssertionError(line)
         return 1
@@ -157,6 +215,19 @@ class DirectApplyTests(unittest.TestCase):
     def approve(self):
         self.authorized += 1
 
+    def test_grid_restore_attempts_original_even_if_temporary_change_fails(self):
+        self.lw.fail_grid_once = True
+        with self.assertRaisesRegex(ValueError, "GridSize"):
+            direct.restore_grid(self.lw, "0.2")
+        self.assertEqual(list(map(float, self.lw.grid_calls)), [0.4, 0.2])
+        self.assertEqual(self.lw.grid, "0.2")
+
+    def test_grid_restore_chooses_finite_distinct_fallback(self):
+        original = "1e308"
+        direct.restore_grid(self.lw, original)
+        self.assertEqual(list(map(float, self.lw.grid_calls)), [5e307, 1e308])
+        self.assertEqual(self.lw.grid, original)
+
     def test_untitled_scene_keeps_unsaved_existing_object_and_camera(self):
         original = direct.normalize_snapshot(self.lw, self.lw.snapshot())
         shader = self.lw.live[OLD]
@@ -166,6 +237,7 @@ class DirectApplyTests(unittest.TestCase):
         self.assertEqual(self.lw.selected, CAMERA)
         self.assertEqual(self.lw.current, OLD)
         self.assertEqual(self.lw.grid, "0.2")
+        self.assertEqual(list(map(float, self.lw.grid_calls)), [0.4, 0.2])
         self.assertEqual(self.lw.camera, b"8")
         self.assertEqual(self.lw.history, ["Camera position"])
         self.assertEqual(self.lw.live[OLD], shader)
@@ -301,6 +373,171 @@ class DirectApplyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Nonfinite"):
             self.addition().apply(data, self.approve)
         self.assertEqual(self.lw.loads, 0)
+
+    def imported(self, change, lw, stage):
+        change.changed = True
+        lw.command("LoadObject " + str(stage))
+        lw.placement = PLACEMENT
+
+    def test_explicit_transform_uses_verified_import_and_world_geometry(self):
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        change = self.addition()
+        target, _, _ = change.apply(data, self.approve, PLACEMENT,
+                                    lambda: self.imported(change, self.lw, self.stage))
+        self.assertEqual(target, "10000001")
+        self.assertEqual(self.authorized, 1)
+        self.assertEqual(self.lw.selected, CAMERA)
+        self.assertEqual(self.lw.grid, "0.2")
+        self.assertEqual(self.lw.history, ["Camera position"])
+        # Confirmation validates the archived initial placement and permits
+        # later animation or other authored placement changes on the prop.
+        self.lw.serialized_rotation_override = (0.3, 0.2, 0.1)
+        self.lw.live_rotation_override = (0.3, 0.2, 0.1)
+        self.assertEqual(direct.verify_current(self.lw, str(self.root), target, lambda: True, PLACEMENT)[0], target)
+        verified = self.root / "verified.lws"
+        original = verified.read_bytes()
+        verified.write_bytes(original.replace(b"RotationOrder 3", b"RotationOrder 2"))
+        with self.assertRaisesRegex(ValueError, "rotation order"):
+            direct.verify_current(self.lw, str(self.root), target, lambda: True, PLACEMENT)
+        self.assertEqual(self.lw.loads, 1)
+
+    def test_transformed_first_prop_accepts_only_equivalent_new_content_row(self):
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        self.lw = FakeLayout()
+        self.lw.selected = None
+        self.lw.content_dir = str(self.root)
+        record = b"ContentDir :" + str(self.root)[1:].encode() + b"\n"
+        change = self.addition()
+        def import_scene():
+            self.imported(change, self.lw, self.stage)
+            self.lw.extra_scene = record
+        target, _, _ = change.apply(data, self.approve, PLACEMENT, import_scene)
+        self.assertEqual(target, "10000001")
+        self.assertNotIn(b"ContentDir", (self.root / "before.lws").read_bytes())
+        self.assertIn(record, (self.root / "verified.lws").read_bytes())
+        self.assertEqual(direct.verify_current(self.lw, str(self.root), target, lambda: True, PLACEMENT)[0], target)
+
+    def test_transformed_content_change_or_ambiguous_row_refuses_after_import(self):
+        data = _prop(points=LOCAL_POINTS)
+        other = self.root / "other"
+        other.mkdir()
+        matching = b"ContentDir " + str(self.root).encode() + b"\n"
+        different = b"ContentDir " + str(other).encode() + b"\n"
+        for populated, row, content in ((False, different, self.root),
+                                        (False, matching * 2, self.root),
+                                        (False, matching, other),
+                                        (True, matching, self.root)):
+            with self.subTest(populated=populated, row=row, content=content), tempfile.TemporaryDirectory() as folder:
+                stage = Path(folder) / "model.lwo"
+                stage.write_bytes(data)
+                lw = FakeLayout(self.before if populated else None)
+                lw.content_dir = str(self.root)
+                change = direct.Addition(lw, folder, lambda: True)
+                def import_scene():
+                    self.imported(change, lw, stage)
+                    lw.extra_scene = row
+                    lw.content_dir = str(content)
+                with self.assertRaisesRegex(apply.RestoreError, "content directory|changed existing scene data"):
+                    change.apply(data, self.approve, PLACEMENT, import_scene)
+                self.assertEqual(lw.loads, 1)
+                self.assertTrue((Path(folder) / "before.lws").exists())
+                self.assertFalse((Path(folder) / "verified.lws").exists())
+
+    def test_transformed_content_getter_is_required_before_mutation(self):
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        self.lw.LWDirInfoFunc = None
+        with self.assertRaisesRegex(ValueError, "content directory"):
+            self.addition().apply(data, self.approve, PLACEMENT, lambda: self.fail("No import allowed"))
+        self.assertEqual(self.authorized, 0)
+        self.assertEqual(self.lw.loads, 0)
+        # The ordinary LoadObject route does not depend on the directory getter.
+        self.addition().apply(data, self.approve)
+        self.assertEqual(self.lw.loads, 1)
+
+    def test_transformed_initial_duplicate_content_refuses_before_load(self):
+        self.lw.extra_scene = (b"ContentDir " + str(self.root).encode() + b"\n") * 2
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "content directory"):
+            self.addition().apply(data, self.approve, PLACEMENT, lambda: self.fail("No import allowed"))
+        self.assertEqual(self.authorized, 0)
+        self.assertEqual(self.lw.loads, 0)
+
+    def test_transformed_preserves_existing_content_row(self):
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        record = b"ContentDir :" + str(self.root)[1:].encode() + b"\n"
+        self.lw.extra_scene = record
+        change = self.addition()
+        change.apply(data, self.approve, PLACEMENT, lambda: self.imported(change, self.lw, self.stage))
+        self.assertIn(record, (self.root / "before.lws").read_bytes())
+        self.assertIn(record, (self.root / "verified.lws").read_bytes())
+
+    def test_transformed_content_change_during_authorization_refuses_before_load(self):
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        other = self.root / "other"
+        other.mkdir()
+        def change_content():
+            self.lw.content_dir = str(other)
+        with self.assertRaisesRegex(ValueError, "content directory changed before addition"):
+            self.addition().apply(data, change_content, PLACEMENT, lambda: self.fail("No import allowed"))
+        self.assertEqual(self.lw.loads, 0)
+
+    def test_explicit_placement_refuses_wrong_live_and_serialized_values(self):
+        changes = {"serialized_rotation_override": (0.3, 0.2, 0.1),
+                   "live_rotation_override": (0.3, 0.2, 0.1),
+                   "world_points": ((0., 0., 0.),) + WORLD_POINTS[1:]}
+        for attribute, value in changes.items():
+            with self.subTest(attribute=attribute), tempfile.TemporaryDirectory() as folder:
+                stage = Path(folder) / "model.lwo"
+                data = _prop(points=LOCAL_POINTS)
+                stage.write_bytes(data)
+                lw = FakeLayout(self.before)
+                setattr(lw, attribute, value)
+                change = direct.Addition(lw, folder, lambda: True)
+                with self.assertRaisesRegex(apply.RestoreError, "transform|placement|world geometry"):
+                    change.apply(data, self.approve, PLACEMENT, lambda: self.imported(change, lw, stage))
+                self.assertFalse((Path(folder) / "verified.lws").exists())
+                self.assertTrue((Path(folder) / "before.lws").exists())
+                self.assertEqual(lw.loads, 1)
+
+    def test_explicit_placement_checks_local_pivot_and_callback_before_load(self):
+        data = _prop(points=LOCAL_POINTS, pivot=(1., 0., 0.))
+        self.stage.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "local layer"):
+            self.addition().apply(data, self.approve, PLACEMENT, lambda: self.fail("Preflight must refuse before import"))
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "scene import"):
+            self.addition().apply(data, self.approve, PLACEMENT)
+        for placement in (PLACEMENT[:-1], PLACEMENT[:-1] + (0.,), PLACEMENT[:-1] + (float("nan"),)):
+            with self.assertRaisesRegex(ValueError, "Layout placement"):
+                self.addition().apply(data, self.approve, placement, lambda: self.fail("Preflight must refuse before import"))
+        self.assertEqual(self.authorized, 0)
+        self.assertEqual(self.lw.loads, 0)
+
+    def test_tampered_import_refuses_without_marking_scene_changed(self):
+        data = _prop(points=LOCAL_POINTS)
+        self.stage.write_bytes(data)
+        change = self.addition()
+        def refuse():
+            raise ValueError("Source scene changed")
+        with self.assertRaisesRegex(ValueError, "Source scene changed"):
+            change.apply(data, self.approve, PLACEMENT, refuse)
+        self.assertFalse(change.changed)
+        self.assertEqual(self.lw.loads, 0)
+
+    def test_motion_requires_static_key_time_and_one_key_per_channel(self):
+        rows = motion(PLACEMENT[:3], rotation=PLACEMENT[3:6], scale=PLACEMENT[6:])
+        for invalid in (rows.replace(b"RotationOrder 3", b"RotationOrder 2"),
+                        rows.replace(b"  1\n", b"  2\n", 1),
+                        rows.replace(b"  Key 2.125 0", b"  Key 2.125 1", 1)):
+            with self.assertRaisesRegex(ValueError, "transform|rotation order|envelope"):
+                direct._motion_identity(invalid, (0., 0., 0.), PLACEMENT)
 
     def test_changed_live_prop_prevents_delayed_confirmation(self):
         target, _, _ = self.addition().apply(self.stage.read_bytes(), self.approve)

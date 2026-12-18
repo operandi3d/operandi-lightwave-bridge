@@ -20,6 +20,8 @@ class DirectHost(ModelHost):
         super().__init__()
         self.active = False
         self.translation = [0., 0., 0.]
+        self.rotation = [0., 0., 0.]
+        self.scale = [1., 1., 1.]
         self.shear = [0., 0., 0.]
         self.evaluated_world = None
         self.choices = []
@@ -32,14 +34,14 @@ class DirectHost(ModelHost):
 
     def anim_get(self, item):
         return dict(rig=[], joint=False, channels={},
-                    transform=dict(translation=self.translation[:], rotation=[0., 0., 0.],
-                                   scale=[1., 1., 1.], shear=self.shear[:]),
+                    transform=dict(translation=self.translation[:], rotation=self.rotation[:],
+                                   scale=self.scale[:], shear=self.shear[:]),
                     pivot=dict(position=[0., 0., 0.], rotation=[0., 0., 0.]))
 
     def scene_snapshot(self, matrices=None, transforms=False):
         if transforms:
-            world = self.evaluated_world or [[1.,0.,0.,0.], [0.,1.,0.,0.], [0.,0.,1.,0.],
-                                             [*self.translation,1.]]
+            matrix = direct.direct_placement._native_matrix(self.translation, self.rotation, self.scale, {})
+            world = self.evaluated_world or [list(row) for row in zip(*matrix)]
             return {"meshes": [dict(id=entry["id"], world=world) for entry in self.items()]}
         return super().scene_snapshot(matrices)
 
@@ -93,12 +95,18 @@ class DirectClientTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def offer(self, scene="Untitled", session=None, generation=None):
-        return self.wire.advertise(session or self.session, generation or self.generation, scene)
+    def offer(self, scene="Untitled", session=None, generation=None, scene_import=True):
+        return self.wire.advertise(session or self.session, generation or self.generation, scene,
+                                   scene_import=scene_import)
 
     def verified(self, request):
         path = Path(self.wire.ticket_dir(request["ticket"]))
-        shot = b"LWSC\n8\nLoadObjectLayer 1 10000001 model.lwo\nObjectMotion\n"
+        source = self.wire.source_scene(request)
+        if source is None:
+            shot = b"LWSC\n8\nLoadObjectLayer 1 10000001 model.lwo\nObjectMotion\n"
+        else:
+            shot = source.replace(b"LoadObjectLayer 1 10000000 ", b"LoadObjectLayer 1 10000001 ", 1)
+            shot = shot.replace(b"PivotPosition 0 0 0\n", b"PivotPosition 0 0 0\nPivotRotation 0 0 0\n", 1)
         (path / "verified.lws").write_bytes(shot)
         return dict(target="10000001", model_sha=request["sha"], shot_sha=self.wire.wire.digest(shot))
 
@@ -537,6 +545,93 @@ class DirectClientTests(unittest.TestCase):
         self.assertEqual(plan.changed, ("geometry",))
         self.assertEqual(layers.pivots(plan.data), [pivot])
 
+    def transformed_export(self, host, entry, placement):
+        provisional = link.Link(ids=[entry["id"]], pivots=[bytes(12).hex()])
+        data, notes = link.export(host, provisional)
+        x, y, z = host.translation
+        rx, ry, rz = host.rotation
+        # The real channel extraction and coordinate proof are covered by
+        # the native recipe; the fake supplies deterministic signed channels.
+        return data, notes, (x, y, -z, -ry, -rx, rz, *host.scale)
+
+    def test_transformed_send_requires_matching_companion_and_keeps_local_geometry(self):
+        self.host.rotation = [.2, .1, 0.]
+        self.host.scale = [1.2, .8, 1.5]
+        self.host.translation = [.5, 1., -.25]
+        export = self.patch(direct.direct_placement, "scene_export", side_effect=self.transformed_export)
+        self.offer(scene_import=False)
+        with self.assertRaisesRegex(LinkError, "matching Layout companion"):
+            self.send()
+        self.assertFalse(self.wire.pending_requests())
+        self.offer(scene_import=True)
+        self.patch(direct, "_wait", side_effect=self.receive)
+        self.assertIn("Sent Test Prop", self.send())
+        record = self.record()
+        self.assertEqual(record.pivots, [bytes(12).hex()])
+        original, = self.wire.completed_requests()
+        self.assertEqual(original["placement"], [.5, 1., .25, -.1, -.2, 0., 1.2, .8, 1.5])
+        self.assertEqual(original["client"]["placement"], original["placement"])
+        self.assertTrue(Path(self.wire.source_scene_path(original)).is_file())
+        self.assertGreater(export.call_count, 0)
+        with self.assertRaises(open_model.Unchanged):
+            open_model.prepare(self.host, [self.item])
+        self.host.meshes[self.item]["points"][0] = (-.5, 0., 0.)
+        changed = open_model.prepare(self.host, [self.item])
+        self.assertEqual(changed.changed, ("geometry",))
+        self.assertEqual(layers.pivots(changed.data), [bytes(12)])
+
+    def test_changed_pending_source_placement_refuses_even_with_same_local_mesh(self):
+        self.host.rotation = [.2, 0., 0.]
+        self.patch(direct.direct_placement, "scene_export", side_effect=self.transformed_export)
+        self.offer()
+        self.patch(direct, "_wait", side_effect=lambda request: self.receive(request, lost=True))
+        with self.assertRaisesRegex(LinkError, "unconfirmed"):
+            self.send()
+        self.host.rotation = [.4, 0., 0.]
+        with self.assertRaisesRegex(LinkError, "Restore the submitted prop placement"):
+            direct.run(self.host, "directConfirm")
+        self.assertNotIn(link.TAG, self.host.tags[self.item])
+        self.assertEqual(len(self.wire.pending_requests()), 1)
+
+    def test_transformed_verified_scene_with_wrong_channels_cannot_commit_link(self):
+        self.host.rotation = [.2, 0., 0.]
+        self.patch(direct.direct_placement, "scene_export", side_effect=self.transformed_export)
+        self.offer()
+
+        def wrong(request):
+            found, _ = self.wire.receive(self.wire.offers()[0])
+            self.assertEqual(found, request)
+            fields = self.verified(request)
+            target = Path(self.wire.ticket_dir(request["ticket"])) / "verified.lws"
+            scene = target.read_bytes()
+            # Change the actual imported translation, despite a validly
+            # authenticated receipt for the changed verified scene.
+            scene = scene.replace(b"Key 0 0 0 0 0 0 0 0 0", b"Key 9 0 0 0 0 0 0 0 0", 1)
+            target.write_bytes(scene)
+            fields["shot_sha"] = self.wire.wire.digest(scene)
+            with self.wire.claim(request):
+                return self.wire.reply(request, "added", **fields)
+
+        self.patch(direct, "_wait", side_effect=wrong)
+        with self.assertRaisesRegex(LinkError, "unexpected transform"):
+            self.send()
+        self.assertNotIn(link.TAG, self.host.tags[self.item])
+        self.assertEqual(len(self.wire.pending_requests()), 1)
+
+    def test_nonpositive_scale_and_evaluated_rotation_mismatch_refuse_before_launch(self):
+        launch = Mock()
+        self.host.scale = [-1., 1., 1.]
+        with self.assertRaisesRegex(LinkError, "mirrored"):
+            self.send(launch=launch)
+        self.host.scale = [1., 1., 1.]
+        self.host.rotation = [.2, 0., 0.]
+        self.host.evaluated_world = [[1.,0.,0.,0.], [0.,1.,0.,0.],
+                                     [0.,0.,1.,0.], [0.,0.,0.,1.]]
+        with self.assertRaisesRegex(LinkError, "evaluated placement"):
+            self.send(launch=launch)
+        launch.assert_not_called()
+        self.assertFalse(self.wire.pending_requests())
+
     def test_shear_and_unreported_evaluated_placement_refuse_before_request(self):
         self.offer()
         launch = Mock()
@@ -704,4 +799,94 @@ with patch.object(op,"query",side_effect=gui_ready),patch.object(direct.sys,"pla
 assert (op.history(),op.items(),op.mesh_get(item,data=True))==before
 assert not transport.pending_requests()
 launch.assert_not_called()
+''')
+
+    def test_native_static_scene_export_preserves_local_mesh_and_all_rotation_orders(self):
+        run_recipe(self, '''
+from lwo_link import direct_send as direct, layers, lwo3
+from unittest.mock import patch
+item=op.put_items([{"name":"Asymmetric", "points":[[0,0,0],[1,0,0],[0,.2,0]],"polygons":[[0,1,2]],
+                    "position":[.5,1.,-.25],"rotation":[.3,.2,.1],"scale":[1.2,.8,2.]}])[0]
+original_query=op.query
+def gui_ready(command,*args,**kwargs):
+    if command=="operandi.tool.ready":
+        return True
+    return original_query(command,*args,**kwargs)
+with patch.object(op,"query",side_effect=gui_ready):
+    for order in ("XYZ","ZXY","XZY","YXZ","YZX","ZYX"):
+        op.run("item.channel",item=item,name="rotOrder",value=order)
+        before=op.history(),op.items(),op.mesh_get(item,data=True)
+        plan=direct._prepare(op)
+        repeated=direct._prepare(op)
+        assert plan==repeated
+        assert len(plan.placement)==9 and plan.placement[:3]==(.5,1.,.25),plan.placement
+        assert all(abs(a-b)<1e-12 for a,b in zip(plan.placement[6:],(1.2,.8,2.))),plan.placement
+        assert not any(__import__("struct").unpack(">3f",layers.pivots(plan.data)[0]))
+        local=root/(order+" local.lwo")
+        op.export_file(local,format="lwo3",items=[item],local=True)
+        assert plan.data==local.read_bytes()
+        assert (op.history(),op.items(),op.mesh_get(item,data=True))==before
+''')
+
+    def test_transformed_authenticated_native_link_reopen_updates_local_points(self):
+        run_recipe(self, '''
+from lwo_link import direct_send as direct, layers, open_layout, object_link as link
+from unittest.mock import patch
+item=op.put_items([{"name":"Asymmetric", "points":[[0,0,0],[1,0,0],[0,.2,0]],"polygons":[[0,1,2]],
+                    "position":[.5,1.,-.25],"rotation":[.3,.2,.1],"scale":[1.2,.8,2.]}])[0]
+transport=direct.direct_wire
+inbox=root/"private-inbox"
+inbox.mkdir(mode=0o700)
+transport.wire.inbox=lambda: str(inbox)
+transport.initialize()
+transport.mark_enabled()
+offer=transport.advertise(transport.wire.new_id(),transport.wire.new_id(),"Untitled",scene_import=True)
+def verified(request):
+    found,data=transport.receive(offer)
+    assert found==request and all(abs(a-b)<1e-12 for a,b in zip(request["placement"][6:],[1.2,.8,2.]))
+    scene=transport.source_scene(request)
+    assert transport.wire.digest(scene)==request["scene_sha"]
+    folder=Path(transport.ticket_dir(request["ticket"]))
+    actual=scene.replace(b"LoadObjectLayer 1 10000000 ",b"LoadObjectLayer 1 10000001 ",1)
+    actual=actual.replace(b"PivotPosition 0 0 0\\n",b"PivotPosition 0 0 0\\nPivotRotation 0 0 0\\n",1)
+    (folder/"verified.lws").write_bytes(actual)
+    with transport.claim(request):
+        return transport.reply(request,"added",target="10000001",model_sha=request["sha"],shot_sha=transport.wire.digest(actual))
+original_query=op.query
+def gui_ready(command,*args,**kwargs):
+    if command=="operandi.tool.ready":
+        return True
+    return original_query(command,*args,**kwargs)
+before=op.history()
+with patch.object(op,"query",side_effect=gui_ready), patch.object(direct.sys,"platform","darwin"), patch.object(direct.layout_setup,"layout_processes",return_value=set()), patch.object(direct,"_wait",side_effect=verified), patch.object(open_layout,"adopt_direct"):
+    assert "Sent Asymmetric" in direct.run(op,"directSend")
+    record=link.selected_link(op)
+    literal=record.to_json()
+    assert len(op.history()["undo"])==len(before["undo"])+1
+    assert record.targets==["10000001:1"]
+    assert not any(__import__("struct").unpack(">3f",bytes.fromhex(record.pivots[0])))
+    op.undo()
+    assert not op.tag(item,link.TAG)
+    op.redo()
+    assert op.tag(item,link.TAG)==literal
+(root/"link.json").write_text(literal)
+''', 'scene_save', 'scene_load', '''
+from lwo_link import open_model, object_link as link, lwo3
+record=link.selected_link(op)
+assert record.to_json()==(root/"link.json").read_text()
+item=record.ids[0]
+try:
+    open_model.prepare(op,[item])
+except open_model.Unchanged:
+    pass
+else:
+    raise AssertionError("A transformed prop's local model changed on an unchanged update")
+points=op.mesh_get(item)["points"]
+points[0]=[-.5,0.,0.]
+op.mesh_set(points,item=item)
+changed=open_model.prepare(op,[item])
+assert changed.changed==("geometry",)
+local=root/"Expected local update.lwo"
+op.export_file(local,format="lwo3",items=[item],local=True)
+assert lwo3.inspect(changed.data)["geometry"]==lwo3.inspect(local.read_bytes())["geometry"]
 ''')

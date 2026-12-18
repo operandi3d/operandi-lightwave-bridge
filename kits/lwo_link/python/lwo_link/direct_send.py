@@ -1,6 +1,5 @@
 """Send one new, committed prop to an authenticated Layout window."""
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -10,7 +9,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 
-from . import files, layers, layout_setup, lwo3, materials, object_link, open_guard, open_model, revisions, shading
+from . import direct_placement, files, layers, layout_setup, lwo3, materials, object_link, open_guard, open_model, revisions, shading
 from .lwo3 import LinkError
 
 # Both endpoints use the exact installed transport and receipt definitions.
@@ -18,6 +17,7 @@ _layout = Path(__file__).resolve().parents[2] / "layout"
 sys.path.insert(0, str(_layout))
 try:
     import operandi_direct_wire as direct_wire
+    from operandi_direct_apply import _validate_placement as validate_layout_placement
 finally:
     del sys.path[0]
 
@@ -40,10 +40,14 @@ class NewProp:
     native_materials: str
     document: str
     mark: int
+    placement: tuple | None = None
 
     def client(self):
-        return dict(item=self.item, name=self.name, model=lwo3.digest(self.data),
+        data = dict(item=self.item, name=self.name, model=lwo3.digest(self.data),
                     materials=self.native_materials, document=self.document, mark=self.mark, pid=os.getpid())
+        if self.placement is not None:
+            data["placement"] = list(self.placement)
+        return data
 
 
 def cancel():
@@ -65,26 +69,6 @@ def _ready(host):
     if host.history()["mark"] != mark:
         raise LinkError("Finish the active tool before sending to Layout")
     return mark
-
-
-def _static_placement(host, entry):
-    animation = host.anim_get(entry["id"])
-    transform, pivot = animation["transform"], animation["pivot"]
-    if (entry.get("parent") is not None or animation["channels"] or animation.get("joint")
-            or any(transform["rotation"]) or transform["scale"] != [1., 1., 1.]
-            or any(transform.get("shear", ())) or any(pivot["position"]) or any(pivot["rotation"])):
-        raise LinkError("Use New Layout Scene for parented, animated, rotated, scaled, sheared or pivoted props")
-    translation = transform["translation"]
-    if len(translation) != 3 or not all(math.isfinite(value) for value in translation):
-        raise LinkError("Cannot verify the prop's translation")
-    # The native snapshot's world matrix is its four columns, including
-    # translation. A target or transform stack can differ from anim_get.
-    expected = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [*translation, 1.]]
-    models = [mesh for mesh in host.scene_snapshot(transforms=True)["meshes"]
-              if mesh["id"] == entry["id"]]
-    if len(models) != 1 or models[0].get("world") != expected:
-        raise LinkError("Use New Layout Scene for props with unsupported evaluated placement")
-    return tuple(translation)
 
 
 def _translated_export(host, item, data):
@@ -149,14 +133,18 @@ def _prepare(host, committed=None):
     mark = _ready(host)
     item = entry["id"]
     open_model._editable(host, item)
-    placement = _static_placement(host, entry)
+    placement = direct_placement.static_placement(host, entry)
     if not host.mesh_get(item)["polygons"]:
         raise LinkError("The selected mesh has no polygon faces to send")
-    provisional = object_link.Link(ids=[item], pivots=[bytes(12).hex()])
-    data, notes = object_link.export(host, provisional)
-    if any(placement):
-        data, world_notes = _translated_export(host, item, data)
-        notes = [*notes, *world_notes]
+    channels = None
+    if placement.scene_import:
+        data, notes, channels = direct_placement.scene_export(host, entry, placement)
+    else:
+        provisional = object_link.Link(ids=[item], pivots=[bytes(12).hex()])
+        data, notes = object_link.export(host, provisional)
+        if any(placement.translation):
+            data, world_notes = _translated_export(host, item, data)
+            notes = [*notes, *world_notes]
     incoming = lwo3.Object(data)
     open_model._plain(incoming)
     if _has_image_form(incoming):
@@ -169,9 +157,9 @@ def _prepare(host, committed=None):
     if losses:
         raise LinkError("The selected prop uses unsupported materials. " + " ".join(losses))
     native = materials.fingerprint(host, materials.used_tags(host, [item]))
-    if host.items() != items or _static_placement(host, entry) != placement or _ready(host) != mark:
+    if host.items() != items or direct_placement.static_placement(host, entry) != placement or _ready(host) != mark:
         raise LinkError("The Operandi document changed while checking the prop. Send again")
-    return NewProp(item, str(entry["name"]), data, native, _document_fingerprint(items, item), mark)
+    return NewProp(item, str(entry["name"]), data, native, _document_fingerprint(items, item), mark, channels)
 
 
 def _identity(record):
@@ -452,6 +440,8 @@ def _same_prop(plan, request, committed=False):
     now, original = plan.client(), request["client"]
     if any(now[key] != original[key] for key in ("item", "name", "model", "materials")):
         raise LinkError("Restore the submitted prop and material before confirming Send to Layout")
+    if original.get("placement") != now.get("placement"):
+        raise LinkError("Restore the submitted prop placement before confirming Send to Layout")
     if original.get("document", now["document"]) != now["document"]:
         raise LinkError("Restore the submitted document and selection before confirming Send to Layout")
     if not committed and original["pid"] == os.getpid() and now["mark"] != original["mark"]:
@@ -482,6 +472,17 @@ def _verify_result(plan, request, result):
     target = result.get("target", "")
     if not isinstance(target, str) or not re.fullmatch(r"1[0-9a-f]{7}", target):
         raise _uncertain(request)
+    expected_placement = list(plan.placement) if plan.placement is not None else None
+    if request.get("placement") != expected_placement:
+        raise _uncertain(request)
+    if expected_placement is not None:
+        try:
+            source = direct_wire.source_scene(request)
+            if not source or batch.read(str(folder / "source.lws")) != source:
+                raise _uncertain(request)
+            validate_layout_placement(raw, target, (0., 0., 0.), expected_placement)
+        except (ValueError, OSError) as error:
+            raise LinkError(str(_uncertain(request)) + "\n" + str(error)) from error
     pivots = [value.hex() for value in layers.pivots(plan.data)]
     if len(pivots) != 1:
         raise _uncertain(request)
@@ -604,11 +605,16 @@ def run(host, action, window="", *, launch=None):
             if not direct_wire.enabled():
                 raise LinkError("Complete Copy Layout Setup before sending a new prop")
             card = _destination(host, window, launch)
+            if plan.placement is not None and card.get("scene_import") != 1:
+                raise LinkError("Install and enable the matching Layout companion for transformed props")
             # The launch/chooser has finished. Recheck Native selection and
             # history before the remote action, then make one durable request.
             if plan != _prepare(host):
                 raise LinkError("The selected prop changed. Send again")
-            request = direct_wire.new_request(card, plan.data, client=plan.client())
+            if plan.placement is None:
+                request = direct_wire.new_request(card, plan.data, client=plan.client())
+            else:
+                request = direct_wire.new_request(card, plan.data, client=plan.client(), placement=list(plan.placement))
             return _finish(host, plan, request, _wait(request))
     except (KeyError, TypeError, ValueError, OSError) as error:
         raise LinkError("Cannot verify Send to Layout. %s" % error) from error

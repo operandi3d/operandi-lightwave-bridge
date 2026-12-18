@@ -4,12 +4,14 @@ A LoadObject call has no trustworthy undo contract. Keep the original scene
 and live object copies, and report uncertainty if anything cannot be proven.
 """
 from __future__ import absolute_import
+from collections import Counter
 import math
 import os
 import re
 import struct
 
 import operandi_apply as apply
+import operandi_direct_scene as source
 import operandi_live_mesh as mesh
 import operandi_shot_check as scenes
 import operandi_wire as wire
@@ -25,6 +27,39 @@ def scene_name(lw):
     if value.startswith(":"):
         value = "/" + value[1:]
     return os.path.realpath(value) if os.path.isabs(value) else value
+
+
+def _content_path(value):
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    if not isinstance(value, type(u"")):
+        raise ValueError("Cannot verify Layout's content directory")
+    value = value.replace("\\", "/")
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    if value.startswith(":"):
+        value = "/" + value[1:]
+    if (not os.path.isabs(value) or value.startswith("//") or '"' in value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ValueError("Cannot verify Layout's content directory")
+    directory = os.path.normcase(os.path.realpath(value))
+    if not os.path.isdir(directory):
+        raise ValueError("Layout's content directory does not exist")
+    return directory
+
+
+def content_directory(lw):
+    """Read Layout's current directory through the documented SDK global."""
+    try:
+        getter = lw.LWDirInfoFunc
+        key = getattr(lw, "LWFTYPE_CONTENT", "Content")
+        try:
+            path = getter(key)
+        except TypeError:
+            path = getter()(key)
+        return _content_path(path)
+    except (AttributeError, TypeError, UnicodeError):
+        raise ValueError("Cannot verify Layout's content directory")
 
 
 def objects(lw):
@@ -161,6 +196,32 @@ def _field(raw, name):
     return values[0]
 
 
+def verified_grid(raw):
+    grid = _field(raw, b"GridSize").decode("ascii")
+    numeric = float(grid)
+    if not re.match(r"^[0-9.+eE-]+$", grid) or numeric <= 0 or math.isnan(numeric) or math.isinf(numeric):
+        raise ValueError("Cannot verify Layout's current grid")
+    return grid
+
+
+def restore_grid(lw, grid):
+    """Freeze Layout's automatic sizing at the original viewport scale."""
+    original = float(grid)
+    temporary = original * 2.
+    if math.isinf(temporary):
+        temporary = original / 2.
+    if (math.isnan(temporary) or math.isinf(temporary) or temporary <= 0. or temporary == original):
+        raise ValueError("Cannot verify a distinct Layout grid size")
+    # Setting the existing value can report success but leave automatic
+    # sizing active. An actual change and return preserves the grid after
+    # Layout has had an opportunity to evaluate the replacement geometry.
+    try:
+        apply.command(lw, "GridSize", format(temporary, ".17g"))
+    finally:
+        apply.command(lw, "GridSize", grid)
+        apply.command(lw, "RefreshNow")
+
+
 def _same_rows(prior, current):
     if len(prior) != len(current):
         return False
@@ -169,7 +230,16 @@ def _same_rows(prior, current):
                for a, b in zip(prior, current))
 
 
-def check_addition(before, after, model):
+def _content_rows(raw, expected):
+    records = [(index, line.split(None, 1)) for index, line in _top_level(raw)
+               if line.split(None, 1)[:1] == [b"ContentDir"]]
+    if len(records) > 1 or any(len(fields) != 2 or _content_path(fields[1].strip()) != expected
+                               for _, fields in records):
+        raise ValueError("Scene copy disagrees with Layout's content directory")
+    return [index for index, _ in records]
+
+
+def check_addition(before, after, model, content_dir=None):
     """Return the one added ID only if every old scene line is preserved."""
     old, new = _items(before), _items(after)
     added = set(new) - set(old)
@@ -178,7 +248,10 @@ def check_addition(before, after, model):
     key = next(iter(added))
     prev, current = before.splitlines(True), after.splitlines(True)
     start = new[key]
+    previous_content = _content_rows(before, content_dir) if content_dir is not None else []
+    current_content = _content_rows(after, content_dir) if content_dir is not None else []
     if not any(identity.startswith(b"1") for identity in old):
+        remove = []
         # Layout serializes no CurrentObject field in a wholly empty model
         # list. The new first prop gives that field the valid index zero.
         previous = [i for i, line in _top_level(before) if line.startswith(b"CurrentObject ")]
@@ -187,6 +260,17 @@ def check_addition(before, after, model):
             index = added_selection[0]
             if current[index].strip() != b"CurrentObject 0" or index <= start:
                 raise ValueError("Unexpected first Layout object selection")
+            remove.append(index)
+        # A transformed first-object import into an empty scene can make
+        # Layout serialize the already active ContentDir for the first time.
+        # Compare without that one equivalent row, leaving the verified copy
+        # itself intact. Populated scenes still use the strict row comparison.
+        if not previous_content and current_content:
+            index = current_content[0]
+            if index <= start:
+                raise ValueError("Unexpected Layout content directory record")
+            remove.append(index)
+        for index in sorted(remove, reverse=True):
             del current[index]
     end = start + len(current) - len(prev)
     if end <= start:
@@ -288,56 +372,133 @@ def _same_pivot_coordinate(field, expected):
         return False
 
 
-def _motion_identity(block, pivot):
-    # LoadObject initializes the item's position and pivot to LAYR's origin,
-    # with the exported absolute points already in that coordinate system.
-    # All nine channels must have one initial key at frame zero.
+def _placement_values(pivot, placement):
+    """The scene-merge route uses local points and an explicit static S/R/T."""
+    if placement is None:
+        return tuple(pivot) + (0., 0., 0., 1., 1., 1.)
+    if tuple(pivot) != (0., 0., 0.):
+        raise ValueError("Invalid local layer for a signed Layout placement")
+    return tuple(source.placement_values(placement))
+
+
+def _same_channel(value, expected):
+    # These channels originate in double-precision scene text, but Layout
+    # evaluates the channels as f32. Allow that rounding in both readbacks.
+    value = float(value)
+    return (not math.isnan(value) and not math.isinf(value) and
+            abs(value - expected) <= abs(expected) * 2e-7)
+
+
+def _motion_identity(block, pivot, placement=None):
+    # LoadObject initializes position from the layer pivot. A one-object
+    # scene import instead initializes it from the signed nine static keys.
+    expected = _placement_values(pivot, placement)
     start = block.find(b"ObjectMotion\n")
     finish = block.find(b"RotationOrder", start)
     if start < 0 or finish < 0:
         raise ValueError("Cannot verify the new prop's placement")
     motion = block[start:finish]
-    channels = re.findall(br"(?m)^Channel ([0-8])\s*$", motion)
-    keys = re.findall(br"(?m)^\s*Key ([^\r\n]+)$", motion)
-    if channels != [str(i).encode("ascii") for i in range(9)] or len(keys) != 9:
+    channels = re.split(br"(?m)^Channel ([0-8])\s*\n", motion)
+    if (channels[0].strip() != b"ObjectMotion\nNumChannels 9" or
+            channels[1::2] != [str(i).encode("ascii") for i in range(9)]):
         raise ValueError("Unexpected new Layout motion channels")
-    for index, key in enumerate(keys):
-        fields = key.split()
-        if len(fields) != 9 or float(fields[1]) != 0:
+    for index, envelope in enumerate(channels[2::2]):
+        rows = [line.strip() for line in envelope.splitlines()]
+        if (len(rows) not in (4, 5) or rows[:2] != [b"{ Envelope", b"1"] or
+                rows[-1] != b"}" or (len(rows) == 5 and rows[3] != b"Behaviors 1 1")):
+            raise ValueError("Unexpected new Layout motion envelope")
+        fields = rows[2].split()
+        if len(fields) != 10 or fields[0] != b"Key" or any(float(value) != 0 for value in fields[2:]):
             raise ValueError("The imported prop has an unexpected transform")
-        if index < 3:
-            correct = _same_pivot_coordinate(fields[0], pivot[index])
+        if placement is not None:
+            correct = _same_channel(fields[1], expected[index])
+        elif index < 3:
+            correct = _same_pivot_coordinate(fields[1], expected[index])
         else:
-            correct = float(fields[0]) == (0.0 if index < 6 else 1.0)
+            correct = float(fields[1]) == expected[index]
         if not correct:
             raise ValueError("The imported prop has an unexpected transform")
     scene = b"LWSC\n8\n" + block
+    if _field(scene, b"RotationOrder") != b"3":
+        raise ValueError("The imported prop has an unexpected rotation order")
     position = _field(scene, b"PivotPosition").split()
     rotation = _field(scene, b"PivotRotation").split()
-    if (len(position) != 3 or not all(_same_pivot_coordinate(value, expected)
-                                     for value, expected in zip(position, pivot))
+    if (len(position) != 3 or not all(_same_pivot_coordinate(value, coordinate)
+                                     for value, coordinate in zip(position, pivot))
             or len(rotation) != 3 or any(float(value) != 0 for value in rotation)):
         raise ValueError("The imported prop has an unexpected pivot")
 
 
-def _validate_placement(after, key, pivot):
+def _validate_placement(after, key, pivot, placement=None):
     lines = after.splitlines(True)
     start = _items(after)[key.encode("ascii")]
     # New prop has no bones and therefore terminates at another item record
     # or just before the following scene attributes. The first motion channels
     # and pivot values belong to the new object.
     end = next((i for i, line in _top_level(after) if i > start and _ITEM.match(line)), len(lines))
-    _motion_identity(b"".join(lines[start:end]), pivot)
+    _motion_identity(b"".join(lines[start:end]), pivot, placement)
 
 
-def _verify_live_placement(lw, key, pivot):
+def _verify_live_placement(lw, key, pivot, placement=None):
     info, item = lw.LWItemInfo(), apply._target(lw, key)
     time = lw.LWInterfaceInfo().curTime
-    for parameter, expected in ((lw.LWIP_POSITION, pivot), (lw.LWIP_W_POSITION, pivot),
-                                (lw.LWIP_PIVOT, pivot), (lw.LWIP_ROTATION_ITEM, (0., 0., 0.)),
-                                (lw.LWIP_SCALING, (1., 1., 1.))):
-        if tuple(info.param(item, parameter, time)) != expected:
-            raise ValueError("The added Layout item's live placement differs from the staged layer")
+    expected = _placement_values(pivot, placement)
+    for parameter, values in ((lw.LWIP_POSITION, expected[:3]), (lw.LWIP_W_POSITION, expected[:3]),
+                              (lw.LWIP_PIVOT, pivot), (lw.LWIP_ROTATION_ITEM, expected[3:6]),
+                              (lw.LWIP_SCALING, expected[6:])):
+        live = tuple(info.param(item, parameter, time))
+        if placement is None or parameter == lw.LWIP_PIVOT:
+            correct = live == values
+        else:
+            correct = len(live) == 3 and all(_same_channel(value, wanted) for value, wanted in zip(live, values))
+        if not correct:
+            raise ValueError("The added Layout item's live placement differs from the staged model")
+
+
+def _placed_point(point, placement):
+    # Layout RotationOrder 3 is Ry(heading) Rx(pitch) Rz(bank). Apply this
+    # directly to the staged local mesh point, independently of the SDK pose.
+    position, rotation, scale = placement[:3], placement[3:6], placement[6:]
+    h, p, b = rotation
+    x, y, z = [value * size for value, size in zip(point, scale)]
+    x, y = math.cos(b) * x - math.sin(b) * y, math.sin(b) * x + math.cos(b) * y
+    y, z = math.cos(p) * y - math.sin(p) * z, math.sin(p) * y + math.cos(p) * z
+    x, z = math.cos(h) * x + math.sin(h) * z, -math.sin(h) * x + math.cos(h) * z
+    return tuple(value + offset for value, offset in zip((x, y, z), position))
+
+
+def _verify_world_points(lw, key, prop, placement):
+    """Verify the live base and evaluated world mesh, with f32 transform error."""
+    object_info, item = lw.LWObjectInfo(), apply._target(lw, key)
+    if object_info.layerLoaded(item) not in (0, 1):
+        raise ValueError("The added Layout item does not load layer 1")
+    live = object_info.meshInfo(item, True)
+    iterator = live.createMeshIterator(lw.LWMESHITER_POINT)
+    remaining = Counter(prop.points)
+    try:
+        while True:
+            identity = live.iterateMesh(iterator)
+            if not identity:
+                break
+            point = tuple(live.pntBasePos(identity))
+            if remaining[point] <= 0:
+                raise ValueError("The added Layout item's live local geometry differs from the staged model")
+            remaining[point] -= 1
+            actual = tuple(live.pntOtherPos(identity))
+            expected = _placed_point(point, placement)
+            # World points involve several f32 products and sums, including
+            # possible cancellation after large local or translation values.
+            magnitude = sum(abs(value * size) for value, size in zip(point, placement[6:]))
+            for got, wanted, offset in zip(actual, expected, placement[:3]):
+                if (math.isnan(got) or math.isinf(got) or math.isinf(wanted) or math.isnan(wanted) or
+                        abs(got - wanted) > 5e-7 * max(1., magnitude + abs(offset))):
+                    raise ValueError("The added Layout item's world geometry differs from the staged placement")
+            if len(actual) != 3:
+                raise ValueError("Cannot verify the added Layout item's world geometry")
+    finally:
+        live.destroyMeshIterator(iterator)
+    if any(remaining.values()):
+        raise ValueError("The added Layout item's live local geometry is incomplete")
 
 
 def restore_selection(lw, previous, hidden=None):
@@ -393,8 +554,7 @@ class Addition(object):
 
     def restore_view(self):
         self.restore_selection()
-        apply.command(self.lw, "GridSize", self.grid)
-        apply.command(self.lw, "RefreshNow")
+        restore_grid(self.lw, self.grid)
         self.check()
 
     def _capture_prior_objects(self, before):
@@ -442,11 +602,7 @@ class Addition(object):
         scenes._read(before, b"00000000")
         if not self.previous and self.prior:
             raise ValueError("Layout cannot restore an empty selection in a populated shot. Select an existing item and send again")
-        grid = _field(before, b"GridSize").decode("ascii")
-        numeric = float(grid)
-        if not re.match(r"^[0-9.+eE-]+$", grid) or numeric <= 0 or math.isnan(numeric) or math.isinf(numeric):
-            raise ValueError("Cannot verify Layout's current grid")
-        self.grid = grid
+        self.grid = verified_grid(before)
         old_objects = [key.decode("ascii") for key in _items(before) if key.startswith(b"1")]
         # Scene object indexes follow their position in the serialized file,
         # not dictionary iteration order.
@@ -472,21 +628,36 @@ class Addition(object):
                 # native object. Do not assume the original shading survived.
                 raise ValueError("An existing Layout object changed during addition")
 
-    def apply(self, staged, authorize):
+    def apply(self, staged, authorize, placement=None, import_scene=None):
         prop = mesh._load(staged, "Staged model")
         if prop.layer[0] != 0:
             raise ValueError("Send a single ordinary layer-1 object")
+        _placement_values(prop.layer[1], placement)
+        if (placement is None) != (import_scene is None):
+            raise ValueError("Expected a verified one-prop scene import for the signed placement")
         if wire.read(self.model) != staged:
             raise ValueError("The staged model changed")
         apply.source(self.model, ".lwo")
+        content = content_directory(self.lw) if placement is not None else None
         before = self.prepare()
         self.check()
+        if content is not None:
+            _content_rows(before, content)
         authorize()
         if wire.read(self.model) != staged or objects(self.lw) != self.prior:
             raise ValueError("The staged model or active scene changed before addition")
-        self.changed = True
+        if content is not None and content_directory(self.lw) != content:
+            raise ValueError("Layout's content directory changed before addition")
         try:
-            apply.command(self.lw, "LoadObject", self.model)
+            if placement is None:
+                self.changed = True
+                apply.command(self.lw, "LoadObject", self.model)
+            else:
+                # The guarded callback marks changed only when it actually
+                # attempts the command, after its final authorization checks.
+                import_scene()
+                if not self.changed:
+                    raise ValueError("The verified scene import did not attempt an addition")
             self.check()
             current = objects(self.lw)
             added = set(current) - set(self.prior)
@@ -508,16 +679,22 @@ class Addition(object):
             if pose_samples(self.lw, self.poses) != self.poses:
                 raise ValueError("An existing Layout item pose changed during addition")
             after = self.snapshot("after.lws")
-            if check_addition(before, after, self.model) != target:
+            if content is not None and content_directory(self.lw) != content:
+                raise ValueError("Layout's content directory changed during addition")
+            if check_addition(before, after, self.model, content) != target:
                 raise ValueError("Scene copy and live Layout item identities disagree")
-            _validate_placement(after, target, prop.layer[1])
-            _verify_live_placement(self.lw, target, prop.layer[1])
+            _validate_placement(after, target, prop.layer[1], placement)
+            _verify_live_placement(self.lw, target, prop.layer[1], placement)
+            if placement is not None:
+                _verify_world_points(self.lw, target, prop, placement)
             wire.publish(self.after, after)
             if wire.read(self.after) != after or wire.read(self.model) != staged:
                 raise ValueError("The verified scene or staged model changed")
             self.check()
             return target, wire.digest(after), wire.digest(staged)
         except Exception as error:
+            if not self.changed:
+                raise
             # No generic Undo or Delete command can safely restore an arbitrary
             # artist shot after a failed LoadObject. Retain exact recovery
             # evidence and block another attempt until the live result is checked.
@@ -530,7 +707,7 @@ class Addition(object):
                                      (error, self.backup))
 
 
-def verify_current(lw, folder, target, valid):
+def verify_current(lw, folder, target, valid, placement=None):
     """Independently inspect the same live item before accepting a delayed receipt."""
     check = Addition(lw, folder, valid)
     check.check()
@@ -538,6 +715,8 @@ def verify_current(lw, folder, target, valid):
         raise ValueError("Select an existing Layout item before checking the added prop")
     original = wire.read(check.model)
     verified = wire.read(check.after)
+    prop = mesh._load(original, "Previously staged model")
+    _validate_placement(verified, target, prop.layer[1], placement)
     if not check.prior.get(target) or not apply.same(check.prior[target], check.model):
         raise ValueError("The previously added Layout item is missing or changed")
     # Use unique scratch names, so a second confirmation never overwrites a
@@ -545,7 +724,7 @@ def verify_current(lw, folder, target, valid):
     suffix = wire.new_id()
     poses = pose_samples(lw)
     snapshot = check.snapshot("check-" + suffix + ".lws")
-    check.grid = _field(snapshot, b"GridSize").decode("ascii")
+    check.grid = verified_grid(snapshot)
     old_objects = [key.decode("ascii") for key in _items(snapshot) if key.startswith(b"1")]
     old_objects.sort(key=lambda key: _items(snapshot)[key.encode("ascii")])
     if old_objects:

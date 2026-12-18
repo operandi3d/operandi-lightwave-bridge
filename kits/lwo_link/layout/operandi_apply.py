@@ -95,6 +95,7 @@ class Update(object):
         self.previous = selected(lw)
         self.time = lw.LWInterfaceInfo().curTime
         self.hidden = None
+        self.grid = None
         self.switched = False
         self.changing = False
         self.original = wire.read(model)
@@ -124,8 +125,10 @@ class Update(object):
         if self.switched:
             self.check(model)
             if self.private:
-                from operandi_direct_apply import restore_selection
+                from operandi_direct_apply import restore_grid, restore_selection
                 restore_selection(self.lw, self.previous, self.hidden)
+                self.check(model)
+                restore_grid(self.lw, self.grid)
                 self.check(model)
                 self.switched = False
                 return
@@ -147,6 +150,9 @@ class Update(object):
         if not self.previous or (not self.private and len(self.previous) != 1):
             raise ValueError("Leave one item selected in Layout before updating")
         self.before = self.scene_copy(self.source_copy)
+        if self.private:
+            from operandi_direct_apply import verified_grid
+            self.grid = verified_grid(self.before)
         self.hidden = scenes.check_scene(self.before, self.folder, self.key, self.model)
         if self.hidden is None:
             raise ValueError("Cannot verify Layout's last object selection")
@@ -169,10 +175,13 @@ class Update(object):
             self.check(self.model)
             if self.private:
                 from operandi_direct_apply import pose_samples
-                pose_samples(self.lw)
+                self.poses = pose_samples(self.lw)
             if not self.previous or (not self.private and len(self.previous) != 1):
                 raise ValueError("Leave one item selected in Layout before checking the update")
             before = self.scene_copy(self.source_copy)
+            if self.private:
+                from operandi_direct_apply import verified_grid
+                self.grid = verified_grid(before)
             self.hidden = scenes.check_scene(before, self.folder, self.key, self.model)
             if self.hidden is None:
                 raise ValueError("Cannot verify Layout's last object selection")
@@ -187,7 +196,10 @@ class Update(object):
             mesh.verify_mesh(self.original, live)
         finally:
             try:
+                switched = self.switched
                 self.restore_selection(self.model)
+                if switched and self.private:
+                    self._verify_probe(before)
             finally:
                 discard(self.saved, live)
                 discard(self.source_copy, before)
@@ -195,6 +207,20 @@ class Update(object):
         if wire.read(self.model) != self.original:
             raise ValueError("The accepted model changed during verification")
         return wire.digest(before)
+
+    def _verify_probe(self, before):
+        from operandi_direct_apply import _same_rows, pose_samples
+        self.check(self.model)
+        if pose_samples(self.lw, self.poses) != self.poses:
+            raise ValueError("A Layout item pose changed during verification")
+        name = self.after[:-4] + "-checked.lws"
+        restored = self.scene_copy(name)
+        try:
+            if not _same_rows(before.splitlines(True), restored.splitlines(True)):
+                raise ValueError("The Layout scene changed during verification")
+        finally:
+            discard(name, restored)
+        self.check(self.model)
 
     def swap(self, expected, model, data, suffix, authorize=None):
         self.check(expected)
@@ -217,12 +243,10 @@ class Update(object):
         self.restore_selection(model)
         if self.private:
             from operandi_direct_apply import pose_samples
-            grid, = [line.split()[1] for line in self.before.splitlines()
-                     if line.startswith(b"GridSize ")]
-            command(self.lw, "GridSize", grid.decode("ascii"))
             if pose_samples(self.lw, self.poses) != self.poses:
                 raise ValueError("A Layout item pose changed during the update")
-        command(self.lw, "RefreshNow")
+        else:
+            command(self.lw, "RefreshNow")
         self.check(model)
 
     def recover(self):

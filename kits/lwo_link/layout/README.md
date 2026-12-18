@@ -8,7 +8,7 @@
 
 If the path needs a file picker, use **Add Plug-ins** in Layout and choose `OperandiOpen.py` from the installed kit’s `layout` folder. Keep its helpers together. Run `operandi.kit.openFolder` in Operandi to locate the Kits folder.
 
-The receiver advertises the current scene and its process identity only while it can verify its local connection. Explicit sends use authenticated one-use requests in a private per-user folder. A new scene or render invalidates the old connection. Use **Operandi Disconnect** (`Generic_OperandiDisconnect`) to disable direct sending and stop the companion. Enable it again explicitly when needed.
+The receiver advertises the current scene and its process identity only while it can verify its local connection. Transformed props require the matching companion. It authenticates a private, generated single-object scene with nine static transform channels and loads only that object. The existing scene and new live item are checked before confirming the link. Explicit sends use authenticated one-use requests in a private per-user folder. A new scene or render invalidates the old connection. Use **Operandi Disconnect** (`Generic_OperandiDisconnect`) to disable direct sending and stop the companion. Enable it again explicitly when needed.
 
 ## Connect an open prop
 
