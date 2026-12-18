@@ -72,6 +72,59 @@ class ImportBoundaryTests(unittest.TestCase):
         direct_wire.initialize()
         direct_wire.mark_enabled()
 
+    def setup_abandon(self):
+        old = direct_wire.advertise(wire.new_id(), wire.new_id(), "Previous scene")
+        original = direct_wire.new_request(old, _prop())
+        direct_wire.receive(old)
+        direct_wire.reply(original, "recovery", reason="Failed addition")
+        lw = _Layout()
+        lw.scene.filename = "(unnamed)"
+        companion = listener.DirectListener(lw, Mock())
+        companion.closed = False
+        companion._refresh()
+        self.assertEqual(companion.offer["scene"], "Untitled")
+        self.assertEqual(companion.offer["abandon_empty"], 1)
+        return lw, companion, original
+
+    def test_abandon_empty_is_read_only(self):
+        lw, companion, original = self.setup_abandon()
+        with patch.object(direct_wire, "_process_dead", return_value=True):
+            request = direct_wire.new_abandon(companion.offer, original, acknowledged=True)
+            with patch.object(listener.addition, "objects", return_value={}) as objects:
+                self.assertTrue(companion.tick())
+            objects.assert_called_once_with(lw)
+            self.assertEqual(direct_wire.receipt(request)["status"], "empty")
+            self.assertIs(direct_wire.receipt(request)["empty"], True)
+        lw.command.assert_not_called()
+        companion.on_added.assert_not_called()
+
+    def test_abandon_refuses_populated_scene_or_null(self):
+        for found in ({"10000000": "a.lwo"}, {"10000000": None}):
+            with self.subTest(found=found):
+                lw, companion, original = self.setup_abandon()
+                with patch.object(direct_wire, "_process_dead", return_value=True):
+                    request = direct_wire.new_abandon(companion.offer, original, acknowledged=True)
+                    with patch.object(listener.addition, "objects", return_value=found):
+                        companion.tick()
+                    answer = direct_wire.receipt(request)
+                    self.assertEqual(answer["status"], "recovery")
+                    self.assertIn("empty Untitled", answer["reason"])
+                lw.command.assert_not_called()
+                companion.on_added.assert_not_called()
+
+    def test_abandon_rechecks_live_generation_after_read_only_proof(self):
+        lw, companion, original = self.setup_abandon()
+        with patch.object(direct_wire, "_process_dead", return_value=True):
+            request = direct_wire.new_abandon(companion.offer, original, acknowledged=True)
+            def changed(_):
+                companion.notice(lw.LWEVNT_NOTIFY_SCENE_CLEAR_STARTING)
+                return {}
+            with patch.object(listener.addition, "objects", side_effect=changed):
+                companion.tick()
+            self.assertEqual(direct_wire.receipt(request)["status"], "recovery")
+        lw.command.assert_not_called()
+        companion.on_added.assert_not_called()
+
     def setup_addition(self):
         lw = _Layout()
         added = Mock()

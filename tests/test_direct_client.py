@@ -95,9 +95,9 @@ class DirectClientTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return patcher.start()
 
-    def offer(self, scene="Untitled", session=None, generation=None, scene_import=True):
+    def offer(self, scene="Untitled", session=None, generation=None, scene_import=True, abandon_empty=False):
         return self.wire.advertise(session or self.session, generation or self.generation, scene,
-                                   scene_import=scene_import)
+                                   scene_import=scene_import, abandon_empty=abandon_empty)
 
     def verified(self, request):
         path = Path(self.wire.ticket_dir(request["ticket"]))
@@ -350,6 +350,140 @@ class DirectClientTests(unittest.TestCase):
         self.assertFalse(self.wire.pending_check(resumed))
         self.assertEqual(self.host.choices, [direct._label(resumed)])
         self.assertEqual(self.wire.pending_requests(), [original])
+
+    def failed_addition(self):
+        old = self.offer("Failed shot")
+
+        def failed(request):
+            found, data = self.wire.receive(old)
+            self.assertEqual(found, request)
+            folder = Path(self.wire.ticket_dir(request["ticket"]))
+            (folder / "before.lws").write_bytes(b"Recovery shot")
+            with self.wire.claim(request):
+                return self.wire.reply(request, "recovery",
+                                       reason="An existing Layout item pose changed during addition")
+
+        with patch.object(direct, "_wait", side_effect=failed):
+            with self.assertRaisesRegex(LinkError, "pose changed"):
+                self.send()
+        original, = self.wire.pending_requests()
+        self.wire.withdraw(old["session"])
+        fresh = self.offer(session=self.wire.wire.new_id(), generation=self.wire.wire.new_id(),
+                           abandon_empty=True)
+        return original, fresh
+
+    def blank_proof(self, fresh, original, *, empty=True):
+        def prove(check):
+            found, prior = self.wire.receive_abandon(fresh)
+            self.assertEqual(found, check)
+            self.assertEqual(prior, original)
+            self.assertIs(check["acknowledged"], True)
+            with self.wire.claim(check):
+                self.wire.authorize(check, fresh)
+                if empty:
+                    return self.wire.reply(check, "empty", empty=True)
+                return self.wire.reply(check, "refused", reason="Untitled scene contains objects")
+        return prove
+
+    def test_failed_first_send_releases_only_after_review_and_verified_blank_scene(self):
+        original, fresh = self.failed_addition()
+        folder = Path(self.wire.ticket_dir(original["ticket"]))
+        evidence = {file.name: file.read_bytes() for file in folder.iterdir()}
+        history = self.host.history()
+        with self.assertRaisesRegex(LinkError, "pose changed"):
+            direct.run(self.host, "directCancel")
+        with self.assertRaisesRegex(LinkError, "pose changed"):
+            self.send()
+        self.assertIn("still running", direct.preview(self.host))
+        self.assertEqual(self.wire.pending_requests(), [original])
+        with patch.object(self.wire, "_process_dead", return_value=True):
+            with patch.object(direct, "_wait") as wait:
+                self.assertIn(direct._label(fresh), direct.run(self.host, "directAbandon", "0"))
+                wait.assert_not_called()
+            self.assertEqual(self.wire.pending_requests(), [original])
+            self.assertIn("I Discarded the Failed Layout Scene", direct.preview(self.host))
+            with patch.object(direct, "_wait", side_effect=self.blank_proof(fresh, original)):
+                self.assertIn("Failed send released", direct.run(self.host, "directAbandon", "0"))
+        self.assertEqual(self.wire.pending_requests(), [])
+        self.assertIsNotNone(self.wire.abandoned(original))
+        self.assertEqual(self.wire.completed_requests(), [])
+        self.assertEqual(self.host.history(), history)
+        self.assertNotIn(link.TAG, self.host.tags[self.item])
+        for name, data in evidence.items():
+            self.assertEqual((folder / name).read_bytes(), data)
+        with patch.object(direct, "_wait", side_effect=self.receive):
+            self.assertIn("Sent Test Prop", self.send())
+        self.assertNotEqual(self.record().token, original["ticket"])
+        self.assertEqual(self.wire.pending_requests(), [])
+
+    def test_nonempty_blank_proof_keeps_original_pending(self):
+        original, fresh = self.failed_addition()
+        with patch.object(self.wire, "_process_dead", return_value=True):
+            direct.preview(self.host)
+            with patch.object(direct, "_wait", side_effect=self.blank_proof(fresh, original, empty=False)):
+                with self.assertRaisesRegex(LinkError, "contains objects"):
+                    direct.run(self.host, "directAbandon", "0")
+            self.assertIsNone(self.wire.pending_abandon(fresh))
+            self.assertIsNone(self.wire.abandoned(original))
+            self.assertEqual(self.wire.pending_requests(), [original])
+            with patch.object(direct, "_wait", side_effect=self.blank_proof(fresh, original)):
+                self.assertIn("Failed send released", direct.run(self.host, "directAbandon", "0"))
+        self.assertEqual(self.wire.pending_requests(), [])
+        self.assertNotIn(link.TAG, self.host.tags[self.item])
+
+    def test_timed_out_abandonment_proof_cannot_release_later_attempt(self):
+        original, fresh = self.failed_addition()
+        with patch.object(self.wire, "_process_dead", return_value=True):
+            direct.preview(self.host)
+            prior = self.wire.new_abandon(fresh, original, acknowledged=True)
+            self.assertEqual(self.wire.receive_abandon(fresh), (prior, original))
+
+            def late_receipt(check):
+                self.assertNotEqual(check["ticket"], prior["ticket"])
+                self.assertEqual(self.wire.pending_abandon(fresh), check)
+                with self.assertRaisesRegex(ValueError, "no longer pending"):
+                    self.wire.authorize(prior, fresh)
+                # Even a delayed signed empty reply for the superseded check
+                # cannot qualify the active proof.
+                stale = self.wire.reply(prior, "empty", empty=True)
+                self.assertEqual(self.wire.receipt(prior), stale)
+                return stale
+
+            with self.wire.claim(prior):
+                with patch.object(direct, "_wait", side_effect=late_receipt):
+                    with self.assertRaisesRegex(LinkError, "verified"):
+                        direct.run(self.host, "directAbandon", "0")
+            self.assertEqual(self.wire.pending_requests(), [original])
+            self.assertIsNone(self.wire.abandoned(original))
+            self.assertIsNone(self.wire.pending_abandon(fresh))
+            with patch.object(direct, "_wait", side_effect=self.blank_proof(fresh, original)):
+                self.assertIn("Failed send released", direct.run(self.host, "directAbandon", "0"))
+
+    def test_abandon_window_change_requires_new_review(self):
+        original, fresh = self.failed_addition()
+        with patch.object(self.wire, "_process_dead", return_value=True):
+            direct.preview(self.host)
+            renewed = self.offer(session=fresh["session"], generation=self.wire.wire.new_id(),
+                                 abandon_empty=True)
+            with patch.object(direct, "_wait") as wait:
+                self.assertIn("windows changed", direct.run(self.host, "directAbandon", "0"))
+                wait.assert_not_called()
+            self.assertEqual(self.wire.pending_requests(), [original])
+            self.assertIsNone(self.wire.pending_abandon(renewed))
+            with patch.object(direct, "_wait", side_effect=self.blank_proof(renewed, original)):
+                self.assertIn("Failed send released", direct.run(self.host, "directAbandon", "0"))
+
+    def test_failed_send_with_matching_native_link_cannot_be_abandoned(self):
+        original, fresh = self.failed_addition()
+        self.host.tags[self.item][link.TAG] = '{"token": "' + original["ticket"] + '"}'
+        with patch.object(self.wire, "_process_dead", return_value=True):
+            direct.preview(self.host)
+            with patch.object(direct, "_wait") as wait:
+                with self.assertRaisesRegex(LinkError, "native link"):
+                    direct.run(self.host, "directAbandon", "0")
+                wait.assert_not_called()
+        self.assertEqual(self.wire.pending_requests(), [original])
+        self.assertIsNone(self.wire.abandoned(original))
 
     def test_cancel_unclaimed_and_corrupt_receipt_do_not_link(self):
         self.offer()

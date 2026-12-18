@@ -43,7 +43,7 @@ class DirectListener(object):
         self.import_events = None
 
     def scene_name(self):
-        return self.active if self.active else "Untitled"
+        return "Untitled" if self.active in (None, "", "(unnamed)") else self.active
 
     def start(self):
         if self.timer is not None:
@@ -92,7 +92,7 @@ class DirectListener(object):
             self.invalidated = False
             self.offer = None
         if self.offer is None or time.time() - self.offer["seen"] >= 1:
-            self.offer = wire.advertise(self.session, self.generation, self.scene_name())
+            self.offer = wire.advertise(self.session, self.generation, self.scene_name(), abandon_empty=True)
 
     def _authorize(self, request):
         if (not self.valid() or self.offer is None
@@ -185,6 +185,19 @@ class DirectListener(object):
                 return
             wire.reply(request, "confirmed", target=target, shot_sha=shot_sha, model_sha=model_sha)
 
+    def _abandon(self, request, original):
+        """Prove a fresh empty untitled scene without issuing any Layout command."""
+        with wire.claim(request):
+            try:
+                self._authorize(request)
+                if addition.scene_name(self.lw) not in ("", "(unnamed)") or addition.objects(self.lw):
+                    raise ValueError("Abandon requires an empty Untitled Layout scene with no objects or nulls")
+                self._authorize(request)
+            except Exception as error:
+                wire.reply(request, "recovery", reason=str(error))
+                return
+            wire.reply(request, "empty", empty=True)
+
     def tick(self):
         if self.closed:
             return False
@@ -211,6 +224,10 @@ class DirectListener(object):
                     request = wire.receive_adopt(self.offer)
                     if request:
                         adopt.check(self, request)
+                    else:
+                        abandoned = wire.receive_abandon(self.offer)
+                        if abandoned:
+                            self._abandon(*abandoned)
             return True
         except (ValueError, IOError, OSError, KeyError, TypeError):
             # A stale, malformed, cancelled or unauthenticated request must

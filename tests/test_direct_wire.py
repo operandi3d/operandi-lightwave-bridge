@@ -392,6 +392,131 @@ class DirectWireTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 direct.review_allowed(other, original)
 
+    def failed_addition(self):
+        original_offer = self.offer()
+        original = direct.new_request(original_offer, self.model)
+        direct.receive(original_offer)
+        direct.reply(original, "recovery", reason="Addition outcome uncertain")
+        fresh = direct.advertise(wire.new_id(), wire.new_id(), "Untitled", abandon_empty=True)
+        return original_offer, original, fresh
+
+    def test_abandon_requires_dead_process_acknowledgement_and_signed_empty_proof(self):
+        original_offer, original, fresh = self.failed_addition()
+        with self.assertRaisesRegex(ValueError, "still running"):
+            direct.abandon_allowed(fresh, original)
+        direct.withdraw(original_offer["session"])
+        with self.assertRaisesRegex(ValueError, "still running"):
+            direct.abandon_allowed(fresh, original)
+        with patch.object(direct, "_process_dead", return_value=True):
+            with self.assertRaisesRegex(ValueError, "acknowledge"):
+                direct.new_abandon(fresh, original)
+            with direct.claim(original), self.assertRaises(OSError):
+                direct.abandon_allowed(fresh, original)
+            self.assertTrue(direct.abandon_allowed(fresh, original))
+            check = direct.new_abandon(fresh, original, acknowledged=True)
+            self.assertEqual(direct.pending_abandon(fresh), check)
+            with self.assertRaisesRegex(ValueError, "verified"):
+                direct.complete_abandon(original, check)
+            self.assertEqual(direct.receive_abandon(fresh), (check, original))
+            self.assertIsNone(direct.receive_abandon(fresh))
+            with direct.claim(check):
+                direct.authorize(check, fresh)
+                direct.reply(check, "empty", empty=True)
+            marker = direct.complete_abandon(original, check)
+            self.assertEqual(direct.abandoned(original), marker)
+            self.assertEqual(direct.pending_requests(), [])
+            self.assertEqual(direct.completed_requests(), [])
+            self.assertEqual(direct.complete_abandon(original), marker)
+            self.assertEqual(direct.receipt(original)["status"], "recovery")
+            self.assertEqual(direct.receipt(check)["status"], "empty")
+            self.assertEqual(Path(direct.ticket_dir(original["ticket"]), "model.lwo").read_bytes(), self.model)
+            with self.assertRaisesRegex(ValueError, "explicitly abandoned"):
+                direct.review_allowed(fresh, original)
+            direct.finish(check)
+            subsequent = direct.new_request(fresh, self.model)
+            self.assertEqual(direct.receive(fresh), (subsequent, self.model))
+
+    def test_abandon_rejects_legacy_saved_stale_and_confirmed_destinations(self):
+        original_offer, original, fresh = self.failed_addition()
+        with patch.object(direct, "_process_dead", return_value=True):
+            legacy = self.offer(session=wire.new_id())
+            saved = direct.advertise(wire.new_id(), wire.new_id(), "Saved", abandon_empty=True)
+            for offer in (legacy, saved):
+                with self.assertRaisesRegex(ValueError, "fresh Untitled"):
+                    direct.abandon_allowed(offer, original)
+            direct.advertise(fresh["session"], wire.new_id(), "Untitled", abandon_empty=True)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                direct.abandon_allowed(fresh, original)
+            fresh = direct.advertise(wire.new_id(), wire.new_id(), "Untitled", abandon_empty=True)
+            check = direct.new_check(original_offer, original)
+            direct.receive_check(original_offer)
+            direct.reply(check, "confirmed", target="10000000", model_sha=wire.digest(self.model),
+                         shot_sha=wire.digest(b"shot"))
+            direct.finish(check)
+            with self.assertRaisesRegex(ValueError, "already verified"):
+                direct.abandon_allowed(fresh, original)
+
+    def test_abandon_journal_survives_interruption_before_releasing_slot(self):
+        _, original, fresh = self.failed_addition()
+        with patch.object(direct, "_process_dead", return_value=True):
+            check = direct.new_abandon(fresh, original, acknowledged=True)
+            direct.receive_abandon(fresh)
+            direct.reply(check, "empty", empty=True)
+            with patch.object(direct, "finish", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+                direct.complete_abandon(original, check)
+            self.assertEqual(direct.pending_requests(), [original])
+            marker = direct.abandoned(original)
+            direct.finish(check)
+            direct.withdraw(fresh["session"])
+            self.assertEqual(direct.complete_abandon(original), marker)
+            self.assertEqual(direct.pending_requests(), [])
+            journal = Path(direct.ticket_dir(original["ticket"]), "abandoned.json")
+            self.edit_record(journal, proof_mac="0" * 64)
+            with self.assertRaisesRegex(ValueError, "authentication failed"):
+                direct.abandoned(original)
+
+    def test_abandon_rejects_changed_or_unsuccessful_blank_proof(self):
+        _, original, fresh = self.failed_addition()
+        with patch.object(direct, "_process_dead", return_value=True):
+            check = direct.new_abandon(fresh, original, acknowledged=True)
+            direct.receive_abandon(fresh)
+            direct.reply(check, "recovery", reason="Scene contains objects")
+            with self.assertRaisesRegex(ValueError, "verified"):
+                direct.complete_abandon(original, check)
+            direct.finish(check)
+            proof = direct.new_abandon(fresh, original, acknowledged=True)
+            direct.receive_abandon(fresh)
+            direct.reply(proof, "empty", empty=True)
+            direct.advertise(fresh["session"], wire.new_id(), "Untitled", abandon_empty=True)
+            with self.assertRaisesRegex(ValueError, "another Layout scene"):
+                direct.complete_abandon(original, proof)
+            self.assertIsNone(direct.abandoned(original))
+            self.assertEqual(direct.pending_requests(), [original])
+
+    def test_abandon_rejects_unverified_failure_or_racing_confirmation(self):
+        offer = self.offer()
+        original = direct.new_request(offer, self.model)
+        direct.receive(offer)
+        fresh = direct.advertise(wire.new_id(), wire.new_id(), "Untitled", abandon_empty=True)
+        with patch.object(direct, "_process_dead", return_value=True):
+            with self.assertRaisesRegex(ValueError, "signed failed"):
+                direct.abandon_allowed(fresh, original)
+            direct.reply(original, "recovery", reason="Addition uncertain")
+            check = direct.new_check(offer, original)
+            direct.receive_check(offer)
+            empty = direct.new_abandon(fresh, original, acknowledged=True)
+            direct.receive_abandon(fresh)
+            direct.reply(empty, "empty", empty=True)
+            with direct.claim(check), self.assertRaises(OSError):
+                direct.complete_abandon(original, empty)
+            with self.assertRaisesRegex(ValueError, "confirmation is still pending"):
+                direct.complete_abandon(original, empty)
+            with direct.claim(check):
+                direct.finish(check)  # A timed-out client can release its slot while Layout still reads.
+                with self.assertRaises(OSError):
+                    direct.complete_abandon(original, empty)
+            self.assertEqual(direct.complete_abandon(original, empty), direct.abandoned(original))
+
     def verified_addition(self, original_offer=None, drop_reply=False):
         offer = original_offer or self.offer()
         original = direct.new_request(offer, self.model)

@@ -65,7 +65,7 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
     panel = "%s.%s" % (KIT, PANELS.get(action, "transfer"))
     if action in open_layout.ACTIONS and window not in ("", None):
         panel = KIT + ".live"
-    if action in ("directSend", "directConfirm", "directCancel", "directPair"):
+    if action in ("directSend", "directConfirm", "directCancel", "directPair", "directAbandon"):
         panel = KIT + ".live"
     if action in LATER:
         message = "This part of LWO Link isn't in this kit version yet"
@@ -74,7 +74,7 @@ def link(action="", file="", shot="", channels="geometry", replace="false", send
     try:
         if action == "directPair":
             message = direct_send.preview(operandi)
-        elif action in ("directSend", "directConfirm", "directCancel"):
+        elif action in ("directSend", "directConfirm", "directCancel", "directAbandon"):
             operandi.panel_set(panel, "status", "Checking the Layout destination. Wait for confirmation.")
             message = direct_send.run(operandi, action, window=window, launch=layout_setup.launch)
         elif action in open_layout.ACTIONS:

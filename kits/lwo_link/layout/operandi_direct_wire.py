@@ -9,6 +9,7 @@ files already has the same authority as the kit.
 from __future__ import absolute_import
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import hmac
 import json
@@ -199,7 +200,7 @@ def _fresh(card):
     return -1 <= time.time() - card["seen"] <= wire.STALE
 
 
-def advertise(session, generation, scene, scene_import=True):
+def advertise(session, generation, scene, scene_import=True, abandon_empty=False):
     """Publish the identity of the current scene generation on the UI thread."""
     wire.token(session)
     wire.token(generation)
@@ -214,6 +215,8 @@ def advertise(session, generation, scene, scene_import=True):
                   pid=pid, start=start, seen=time.time())
     if scene_import:
         fields["scene_import"] = 1
+    if abandon_empty:
+        fields["abandon_empty"] = 1
     card = _signed("offer", fields)
     _replace(_slot(session, "direct"), card)
     return card
@@ -364,6 +367,8 @@ def _check_original(request, prove=True):
     original = _original(_read(_file(request["original"], "request.json"), "request"))
     if original["action"] != "request":
         raise ValueError("The original Layout request is not a model addition")
+    if prove and abandoned(original):
+        raise ValueError("The original Layout addition was explicitly abandoned")
     if _identity(original) != _identity(request):
         if request.get("reviewed") is not True:
             raise ValueError("The original Layout request is for a different scene")
@@ -377,6 +382,8 @@ def review_allowed(offer, original):
     _original(original)
     if original["action"] != "request":
         raise ValueError("The original Layout request is not a model addition")
+    if abandoned(original):
+        raise ValueError("The original Layout addition was explicitly abandoned")
     card = _current(offer)
     if _identity(card) != _identity(original):
         _reviewed_original(original)
@@ -435,6 +442,70 @@ def new_adopt(offer, original_ticket, revision, target, model_sha, shot_sha):
     return request
 
 
+def _process_dead(original):
+    """Require a dead process or proven PID reuse, not a stale heartbeat."""
+    stamp = process_start(original["pid"])
+    if stamp is not None:
+        return stamp != original["start"]
+    if os.name == "nt":
+        return False  # Windows live transfers remain disabled.
+    try:
+        os.kill(original["pid"], 0)
+    except OSError as error:
+        return error.errno == errno.ESRCH
+    return False
+
+
+def _abandon_destination(offer, original):
+    card = _current(offer)
+    if (card["session"] == original["session"] or card["scene"] != "Untitled"
+            or type(card.get("abandon_empty")) is not int or card["abandon_empty"] != 1
+            or type(offer.get("abandon_empty")) is not int or offer["abandon_empty"] != 1):
+        raise ValueError("Choose a fresh Untitled Layout with the matching companion")
+    return card
+
+
+def _abandon_original(original):
+    """Validate immutable recovery and the original still-pending slot under its claim."""
+    _original(original)
+    if original["action"] != "request" or (receipt(original) or {}).get("status") != "recovery":
+        raise ValueError("Only a signed failed Layout addition can be abandoned")
+    if not _process_dead(original):
+        raise ValueError("The original Layout process is still running or cannot be identified")
+    if original["ticket"] in _completed():
+        raise ValueError("The original Layout addition was already verified")
+    if _read(_slot(original["session"], "direct-request"), "request") != original:
+        raise ValueError("The original Layout request is no longer pending")
+    if abandoned(original):
+        raise ValueError("The original Layout addition was already abandoned")
+
+
+def abandon_allowed(offer, original):
+    """Preview a possible read-only blank-scene proof for a dead failed send."""
+    _abandon_destination(offer, original)
+    with claim(original):
+        _abandon_original(original)
+    return True
+
+
+def new_abandon(offer, original, acknowledged=False):
+    if acknowledged is not True:
+        raise ValueError("Explicitly acknowledge abandoning the failed Layout addition")
+    abandon_allowed(offer, original)
+    request, slot = _new(offer, "abandon", dict(original=original["ticket"],
+                                                original_mac=original["mac"], acknowledged=True))
+    wire.message(slot, request)
+    return request
+
+
+def _abandon_request(request):
+    original = _original(_read(_file(request["original"], "request.json"), "request"))
+    if (request["action"] != "abandon" or request.get("acknowledged") is not True
+            or request.get("original_mac") != original["mac"] or original["action"] != "request"):
+        raise ValueError("Invalid acknowledged Layout abandonment request")
+    return original
+
+
 def authorize(request, offer):
     """Check immediately before mutation, and again before accepting readback."""
     _original(request)
@@ -453,6 +524,8 @@ def authorize(request, offer):
     elif request["action"] == "adopt":
         _adopt_inputs(request["original"], request["revision"], request["target"],
                       request["model_sha"], request["shot_sha"])
+    elif request["action"] == "abandon":
+        abandon_allowed(card, _abandon_request(request))
 
 
 def _receive(offer, action):
@@ -524,6 +597,20 @@ def pending_adopt(offer):
 def receive_adopt(offer):
     """Claim one authenticated explicit recheck; no model or path is received."""
     return _receive(offer, "adopt")
+
+
+def pending_abandon(offer):
+    request = _pending_recheck(offer, "abandon")
+    if request is not None:
+        _abandon_request(request)
+    return request
+
+
+def receive_abandon(offer):
+    request = _receive(offer, "abandon")
+    if request is None:
+        return None
+    return request, _abandon_request(request)
 
 
 @contextmanager
@@ -604,6 +691,94 @@ def _completed():
 def completed_requests():
     """The immutable history survives releasing a slot and native Undo."""
     return [record for record, result in _completed().values()]
+
+
+def _empty_proof(original, check):
+    _original(check)
+    if _abandon_request(check) != original:
+        raise ValueError("The blank Layout proof belongs to another failed send")
+    result = receipt(check)
+    if not result or result.get("status") != "empty" or result.get("empty") is not True:
+        raise ValueError("Layout has not verified the fresh empty scene")
+    if _read(_file(check["ticket"], "claimed.json"), "claim")["ticket"] != check["ticket"]:
+        raise ValueError("The blank Layout proof has no authenticated claim")
+    return result
+
+
+def abandoned(original):
+    """Read and authenticate the terminal abandonment journal, never remove evidence."""
+    _original(original)
+    name = _file(original["ticket"], "abandoned.json")
+    if not os.path.lexists(name):
+        return None
+    marker = _read(name, "abandoned")
+    if marker.get("original") != original["ticket"] or marker.get("original_mac") != original["mac"]:
+        raise ValueError("The abandoned Layout journal changed")
+    check = _read(_file(marker["proof"], "request.json"), "request")
+    result = _empty_proof(original, check)
+    if marker.get("proof_mac") != result["mac"]:
+        raise ValueError("The abandoned Layout proof changed")
+    return marker
+
+
+def _no_live_check(original):
+    """An earlier live confirmation must not race abandonment of the same prop."""
+    for name in os.listdir(root()):
+        if not wire.TOKEN.match(name) or not os.path.isdir(os.path.join(root(), name)):
+            continue
+        record = _file(name, "request.json")
+        if not os.path.lexists(record):
+            continue
+        check = _read(record, "request")
+        if check["ticket"] != name:
+            raise ValueError("The Layout verification journal changed")
+        if check["action"] != "check" or check.get("original") != original["ticket"]:
+            continue
+        claimed = _file(check["ticket"], "claimed.json")
+        if os.path.lexists(claimed):
+            with claim(check):
+                pass
+        slot = _slot(check["session"], "direct-check")
+        if (not os.path.lexists(slot) or _read(slot, "request") != check
+                or receipt(check) is not None):
+            continue
+        try:
+            wire.check_deadline(check)
+        except ValueError:
+            continue
+        if _alive(check):
+            raise ValueError("An earlier Layout confirmation is still pending")
+
+
+def complete_abandon(original, check=None):
+    """Record the explicit abandonment before releasing only its original pending slot."""
+    marker = abandoned(original)
+    if marker is not None:
+        if check is not None:
+            _original(check)
+            if check["ticket"] != marker["proof"]:
+                raise ValueError("A different Layout proof already abandoned this send")
+        if original["ticket"] in _completed():
+            raise ValueError("The abandoned Layout addition was also verified")
+        finish(original)
+        return marker
+    if check is None:
+        raise ValueError("Layout must verify the fresh empty scene")
+    result = _empty_proof(original, check)
+    card = _read(_slot(check["session"], "direct"), "offer")
+    authorize(check, card)
+    with claim(original):
+        _abandon_original(original)
+        _no_live_check(original)
+        if original["ticket"] in _completed():
+            raise ValueError("The original Layout addition was already verified")
+        _abandon_destination(card, original)
+        wire.check_deadline(check)
+        marker = _signed("abandoned", dict(original=original["ticket"], original_mac=original["mac"],
+                                            proof=check["ticket"], proof_mac=result["mac"]))
+        wire.message(_file(original["ticket"], "abandoned.json"), marker)
+        finish(original)
+    return marker
 
 
 def cancel(request):

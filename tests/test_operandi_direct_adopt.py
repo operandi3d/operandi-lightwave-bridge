@@ -23,11 +23,12 @@ class AdoptTests(unittest.TestCase):
         replace.start()
         self.addCleanup(replace.stop)
         direct_wire.initialize()
-        first = direct_wire.advertise(wire.new_id(), wire.new_id(), "Untitled")
+        named = str(self.root / "Initial Scene.lws")
+        first = direct_wire.advertise(wire.new_id(), wire.new_id(), named)
         original = direct_wire.new_request(first, _prop())
         received, staged = direct_wire.receive(first)
         self.assertEqual(original, received)
-        self.layout = FakeLayout()
+        self.layout = FakeLayout(scene=named)
         folder = direct_wire.ticket_dir(original["ticket"])
         with direct_wire.claim(original):
             target, shot_sha, model_sha = addition.Addition(self.layout, folder, lambda: True).apply(

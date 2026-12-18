@@ -20,6 +20,19 @@ _LOAD = re.compile(br"^(LoadObjectLayer\s+)([1-9][0-9]*)(\s+)(1[0-9a-fA-F]{7})(\
 _ITEM = re.compile(br"^(LoadObjectLayer|AddNullObject|AddBone|AddCamera|AddLight)\s+")
 _ID = re.compile(br"^[1-4][0-9a-fA-F]{7}$")
 
+# Fingerprint of our generated, untouched Layout 2025.0.5 ClearScene fixture
+# (tests/fixtures/native-default-layout-2025.0.5.lws). Only environment paths
+# and viewport dimensions, and the observed new-scene frame-rate and
+# navigation preferences are canonicalized, never camera/light fields.
+_DEFAULT_SCENE_SHA = "d2463b5f1cfe77990ef0b14ed70be74a77887e7e10e9c95627d8fc77728527e2"
+_DEFAULT_POSES = {
+    "20000000": ((-2., 2., -2.), (math.pi / 4., math.radians(35.), 0.), (1., 1., 1.), (0., 0., 0.)),
+    "20000001": ((2., 0., 0.), (0., 0., 0.), (1., 1., 1.), (0., 0., 0.)),
+    "30000000": ((0., 0., -5.), (0., 0., 0.), (1., 1., 1.), (0., 0., 0.)),
+}
+_DEFAULT_RENDER_SUFFIXES = {b"SaveRGBImagesPrefix": "/Renders/Final_Render_",
+                            b"SaveAlphaImagesPrefix": "/Renders/Alpha_"}
+
 
 def scene_name(lw):
     """Identify the current Layout document, including the unnamed document."""
@@ -228,6 +241,125 @@ def _same_rows(prior, current):
     return all(a == b or (a.strip().startswith(b"Key ") and
                          b.strip().startswith(b"Key ") and scenes._same_key(a, b))
                for a, b in zip(prior, current))
+
+
+def _default_scene_fingerprint(raw):
+    lines, roots, count = raw.splitlines(True), {}, Counter()
+    content_rows = []
+    for index, line in _top_level(raw):
+        fields = line.strip().split(None, 1)
+        if fields in ([b"DataOverlayLabel"], [b"MultiLayerPath"], [b"MultiLayerFilename"]):
+            lines[index] = fields[0] + b"\n"
+            continue
+        if len(fields) != 2:
+            continue
+        field, value = fields
+        if field == b"ContentDir":
+            content_rows.append(index)
+        elif field == b"FramesPerSecond":
+            if value not in (b"24", b"30"):
+                return None
+            count[field] += 1
+            lines[index] = b"FramesPerSecond\n"
+        elif field == b"NavigationDesiredDevice":
+            if value not in (b"Mouse", b"Keyboard"):
+                return None
+            count[field] += 1
+            lines[index] = b"NavigationDesiredDevice\n"
+        elif field == b"ViewXYWidthHeight":
+            try:
+                dimensions = [int(word) for word in value.split()]
+            except ValueError:
+                return None
+            if len(dimensions) != 4 or min(dimensions[2:]) <= 0:
+                return None
+            count[field] += 1
+            lines[index] = b"ViewXYWidthHeight\n"
+        elif field in _DEFAULT_RENDER_SUFFIXES:
+            path = value.decode("utf-8").replace("\\", "/")
+            if path.startswith(":"):
+                path = "/" + path[1:]
+            suffix = _DEFAULT_RENDER_SUFFIXES[field]
+            if not os.path.isabs(path) or not path.endswith(suffix) or path.startswith("//"):
+                return None
+            root = path[:-len(suffix)]
+            if not os.path.isabs(root) or field in roots:
+                return None
+            roots[field] = os.path.normcase(os.path.realpath(root))
+            count[field] += 1
+            lines[index] = field + b"\n"
+    if (len(content_rows) > 1 or len(roots) != 2 or len(set(roots.values())) != 1 or
+            count != {b"ViewXYWidthHeight": 4, b"SaveRGBImagesPrefix": 1, b"SaveAlphaImagesPrefix": 1,
+                      b"FramesPerSecond": 1, b"NavigationDesiredDevice": 1}):
+        return None
+    for index in content_rows:
+        del lines[index]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return wire.digest(b"".join(lines))
+
+
+def _pristine_default(raw, poses):
+    if _default_scene_fingerprint(raw) != _DEFAULT_SCENE_SHA or set(poses) != set(_DEFAULT_POSES):
+        return False
+    for item, expected in _DEFAULT_POSES.items():
+        rows = poses[item]
+        if len(rows) != 20:
+            return False
+        for row, default in zip(rows, expected * 5):
+            if len(row) != 3 or not all(_same_channel(value, wanted) for value, wanted in zip(row, default)):
+                return False
+    return True
+
+
+def _fresh_camera_position(prior, current):
+    """Verify that only the pristine camera's static world position changed."""
+    camera = "30000000"
+    if (set(prior) != set(current) or any(rows != current[key] for key, rows in prior.items() if key != camera)):
+        raise ValueError("An existing Layout item pose changed during addition")
+    old, new = prior[camera], current[camera]
+    if not new or len(new) != len(old):
+        raise ValueError("Cannot verify Layout's default camera framing")
+    position = new[0]
+    if (len(position) != 3 or
+            any(math.isnan(value) or math.isinf(value) for value in position)):
+        raise ValueError("Cannot verify Layout's default camera framing")
+    for at in range(0, len(new), 4):
+        if new[at] != position or new[at + 1:at + 4] != old[at + 1:at + 4]:
+            raise ValueError("Layout changed more than its default camera framing")
+    return position
+
+
+def _camera_position_keys(raw):
+    lines = raw.splitlines(True)
+    camera = _items(raw).get(b"30000000")
+    motion = next((index for index, line in _top_level(raw) if camera is not None and index > camera
+                   and line.strip() == b"CameraMotion"), None)
+    if motion is None or lines[motion + 1].strip() != b"NumChannels 6":
+        raise ValueError("Cannot verify Layout's default camera motion")
+    keys = []
+    for channel in range(3):
+        start = motion + 2 + channel * 6
+        rows = [line.strip() for line in lines[start:start + 6]]
+        if (len(rows) != 6 or rows[:3] != [b"Channel %d" % channel, b"{ Envelope", b"1"] or
+                rows[4:] != [b"Behaviors 1 1", b"}"]):
+            raise ValueError("Cannot verify Layout's default camera motion")
+        fields = rows[3].split()
+        if len(fields) != 10 or fields[0] != b"Key" or fields[2:] != [b"0"] * 8:
+            raise ValueError("Cannot verify Layout's default camera framing key")
+        keys.append((start + 3, fields[1]))
+    return keys
+
+
+def _compare_framed_camera(before, after, position):
+    """Use a comparison-only copy; the verified scene retains native framing."""
+    lines = after.splitlines(True)
+    for (_, prior), (index, current), expected in zip(_camera_position_keys(before), _camera_position_keys(after), position):
+        if not _same_channel(current, expected):
+            raise ValueError("The serialized camera framing differs from its live pose")
+        lines[index] = re.sub(br"(^\s*Key\s+)[^\s]+", lambda match: match.group(1) + prior,
+                              lines[index], count=1)
+    return b"".join(lines)
 
 
 def _content_rows(raw, expected):
@@ -641,12 +773,16 @@ class Addition(object):
         content = content_directory(self.lw) if placement is not None else None
         before = self.prepare()
         self.check()
-        if content is not None:
-            _content_rows(before, content)
+        fresh_native = not self.prior and self.scene in ("", "(unnamed)")
+        if fresh_native and not _pristine_default(before, self.poses):
+            raise ValueError("Save and reopen this non-default empty Untitled Layout scene before sending to preserve its camera")
+        fresh_content = content_directory(self.lw) if fresh_native and content is None else content
+        if fresh_content is not None:
+            _content_rows(before, fresh_content)
         authorize()
         if wire.read(self.model) != staged or objects(self.lw) != self.prior:
             raise ValueError("The staged model or active scene changed before addition")
-        if content is not None and content_directory(self.lw) != content:
+        if fresh_content is not None and content_directory(self.lw) != fresh_content:
             raise ValueError("Layout's content directory changed before addition")
         try:
             if placement is None:
@@ -676,12 +812,17 @@ class Addition(object):
             if not self.prior and not self.previous:
                 self.previous = [target]
             self.restore_view()
-            if pose_samples(self.lw, self.poses) != self.poses:
-                raise ValueError("An existing Layout item pose changed during addition")
+            current_poses = pose_samples(self.lw, self.poses)
+            framed_position = None
+            if current_poses != self.poses:
+                if not fresh_native:
+                    raise ValueError("An existing Layout item pose changed during addition")
+                framed_position = _fresh_camera_position(self.poses, current_poses)
             after = self.snapshot("after.lws")
-            if content is not None and content_directory(self.lw) != content:
+            if fresh_content is not None and content_directory(self.lw) != fresh_content:
                 raise ValueError("Layout's content directory changed during addition")
-            if check_addition(before, after, self.model, content) != target:
+            comparison = _compare_framed_camera(before, after, framed_position) if framed_position is not None else after
+            if check_addition(before, comparison, self.model, fresh_content) != target:
                 raise ValueError("Scene copy and live Layout item identities disagree")
             _validate_placement(after, target, prop.layer[1], placement)
             _verify_live_placement(self.lw, target, prop.layer[1], placement)

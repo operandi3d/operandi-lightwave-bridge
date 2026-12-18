@@ -1,5 +1,6 @@
 """Verified first-send transactions over a small generated Layout model."""
 from pathlib import Path
+import re
 import struct
 import tempfile
 import unittest
@@ -196,6 +197,66 @@ class FakeLayout:
         return 1
 
 
+class NativeDefaultLayout(FakeLayout):
+    """Generated Layout 2025.0.5 ClearScene snapshot and native auto-framing."""
+    frameEnd = 120
+    fixture = Path(__file__).with_name("fixtures") / "native-default-layout-2025.0.5.lws"
+    light1, light2 = 0x20000000, 0x20000001
+
+    def __init__(self, folder, scene="(unnamed)", autoframe=True):
+        super().__init__(scene=scene)
+        self.default = self.fixture.read_bytes()
+        self.content_dir = str(folder)
+        self.grid = "1"
+        self.curTime = 0.
+        self.selected = None
+        self.camera_position = (0., 0., -5.)
+        self.camera_rotation = (0., 0., 0.)
+        self.autoframe = autoframe
+        self.damage_rotation = False
+        self.materialize_content = False
+
+    def first(self, kind, parent):
+        return self.light1 if kind == self.LWI_LIGHT else super().first(kind, parent)
+
+    def next(self, item):
+        if item == self.light1:
+            return self.light2
+        return super().next(item)
+
+    def param(self, item, parameter, time):
+        values = direct._DEFAULT_POSES.get("%08x" % item)
+        if values is None:
+            return super().param(item, parameter, time)
+        if item == CAMERA:
+            values = (self.camera_position, self.camera_rotation, values[2], values[3])
+        types = (self.LWIP_W_POSITION, self.LWIP_ROTATION_ITEM, self.LWIP_SCALING, self.LWIP_PIVOT)
+        return values[types.index(parameter)]
+
+    def snapshot(self):
+        lines = self.default.splitlines(True)
+        for (index, _), value in zip(direct._camera_position_keys(self.default), self.camera_position):
+            lines[index] = re.sub(br"(^\s*Key\s+)[^\s]+", lambda match: match.group(1) + b"%.17g" % value,
+                                  lines[index], count=1)
+        if self.paths:
+            start = next(index for index, line in enumerate(lines) if line.startswith(b"AddLight "))
+            path = self.paths[NEW].encode()
+            lines[start:start] = (b"LoadObjectLayer 1 10000001 " + path + b"\n" + motion()).splitlines(True)
+            current = next(index for index, line in enumerate(lines) if line.startswith(b"CurrentLight "))
+            lines.insert(current, b"CurrentObject 0\n")
+            if self.materialize_content:
+                lines.append(b"ContentDir :" + self.content_dir[1:].encode() + b"\n")
+        return b"".join(lines)
+
+    def command(self, line):
+        result = super().command(line)
+        if line.startswith("LoadObject ") and self.autoframe:
+            self.camera_position = (.5, .5, -3.559999942779541)
+            if self.damage_rotation:
+                self.camera_rotation = (.1, 0., 0.)
+        return result
+
+
 class DirectApplyTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -250,15 +311,72 @@ class DirectApplyTests(unittest.TestCase):
         self.assertEqual(self.lw.loads, 1)
         self.assertEqual(self.lw.selected, CAMERA)
 
+    def test_untouched_native_default_accepts_only_verified_camera_framing(self):
+        self.lw = NativeDefaultLayout(self.root)
+        self.lw.default = self.lw.default.replace(b"FramesPerSecond 24", b"FramesPerSecond 30").replace(
+            b"NavigationDesiredDevice Mouse", b"NavigationDesiredDevice Keyboard")
+        self.lw.framesPerSecond = 30
+        self.lw.materialize_content = True
+        original = self.lw.default
+        target, _, _ = self.addition().apply(self.stage.read_bytes(), self.approve)
+        self.assertEqual(target, "10000001")
+        self.assertEqual(self.lw.selected, NEW)
+        self.assertEqual(self.lw.loads, 1)
+        verified = (self.root / "verified.lws").read_bytes()
+        self.assertNotEqual([value for _, value in direct._camera_position_keys(original)],
+                            [value for _, value in direct._camera_position_keys(verified)])
+        self.assertEqual((self.root / "before.lws").read_bytes(), self.lw.default)
+        self.assertIn(b"ContentDir :" + str(self.root)[1:].encode(), verified)
+        compare = direct._compare_framed_camera(original, verified, self.lw.camera_position)
+        self.assertEqual(direct.check_addition(original, compare, str(self.stage), str(self.root)), target)
+
+    def test_authored_empty_untitled_camera_or_light_refuses_before_load(self):
+        for authored in ("camera", "light"):
+            with self.subTest(authored=authored), tempfile.TemporaryDirectory() as folder:
+                stage = Path(folder) / "model.lwo"
+                stage.write_bytes(self.stage.read_bytes())
+                lw = NativeDefaultLayout(folder)
+                if authored == "camera":
+                    lw.camera_position = (.25, .5, -6.)
+                else:
+                    lw.default = lw.default.replace(b"Key -2 0 0 0 0 0 0 0 0", b"Key -3 0 0 0 0 0 0 0 0", 1)
+                change = direct.Addition(lw, folder, lambda: True)
+                with self.assertRaisesRegex(ValueError, "Save and reopen.*camera"):
+                    change.apply(stage.read_bytes(), self.approve)
+                self.assertEqual(lw.loads, 0)
+                self.assertFalse(change.changed)
+        self.assertEqual(self.authorized, 0)
+
+    def test_named_default_scene_never_accepts_camera_framing(self):
+        for autoframe in (False, True):
+            with self.subTest(autoframe=autoframe), tempfile.TemporaryDirectory() as folder:
+                stage = Path(folder) / "model.lwo"
+                stage.write_bytes(self.stage.read_bytes())
+                lw = NativeDefaultLayout(folder, scene=str(Path(folder) / "Named.lws"), autoframe=autoframe)
+                change = direct.Addition(lw, folder, lambda: True)
+                if autoframe:
+                    with self.assertRaisesRegex(apply.RestoreError, "pose changed"):
+                        change.apply(stage.read_bytes(), self.approve)
+                    self.assertFalse((Path(folder) / "verified.lws").exists())
+                else:
+                    self.assertEqual(change.apply(stage.read_bytes(), self.approve)[0], "10000001")
+
+    def test_fresh_camera_exception_refuses_other_pose_changes(self):
+        self.lw = NativeDefaultLayout(self.root)
+        self.lw.damage_rotation = True
+        with self.assertRaisesRegex(apply.RestoreError, "more than its default camera framing"):
+            self.addition().apply(self.stage.read_bytes(), self.approve)
+        self.assertFalse((self.root / "verified.lws").exists())
+
     def test_fresh_scene_with_camera_only(self):
-        self.lw = FakeLayout()
+        self.lw = FakeLayout(scene=str(self.root / "Starter.lws"))
         target, _, _ = self.addition().apply(self.stage.read_bytes(), self.approve)
         self.assertEqual(target, "10000001")
         self.assertEqual(self.lw.selected, CAMERA)
         self.assertEqual(self.lw.history, ["Camera position"])
 
     def test_fresh_default_scene_keeps_first_prop_current(self):
-        self.lw = FakeLayout()
+        self.lw = FakeLayout(scene=str(self.root / "Starter.lws"))
         self.lw.selected = None
         target, _, _ = self.addition().apply(self.stage.read_bytes(), self.approve)
         self.assertEqual(target, "10000001")
@@ -405,7 +523,7 @@ class DirectApplyTests(unittest.TestCase):
     def test_transformed_first_prop_accepts_only_equivalent_new_content_row(self):
         data = _prop(points=LOCAL_POINTS)
         self.stage.write_bytes(data)
-        self.lw = FakeLayout()
+        self.lw = FakeLayout(scene=str(self.root / "Starter.lws"))
         self.lw.selected = None
         self.lw.content_dir = str(self.root)
         content = str(self.root)
@@ -433,7 +551,7 @@ class DirectApplyTests(unittest.TestCase):
             with self.subTest(populated=populated, row=row, content=content), tempfile.TemporaryDirectory() as folder:
                 stage = Path(folder) / "model.lwo"
                 stage.write_bytes(data)
-                lw = FakeLayout(self.before if populated else None)
+                lw = FakeLayout(self.before if populated else None, scene=str(self.root / "Starter.lws"))
                 lw.content_dir = str(self.root)
                 change = direct.Addition(lw, folder, lambda: True)
                 def import_scene():

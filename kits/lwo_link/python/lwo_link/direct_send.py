@@ -21,7 +21,7 @@ try:
 finally:
     del sys.path[0]
 
-ACTIONS = ("directPair", "directSend", "directConfirm", "directCancel")
+ACTIONS = ("directPair", "directSend", "directConfirm", "directCancel", "directAbandon")
 LIVE = "lwo_link.live"
 WAIT = 4.0
 POLL = 0.05
@@ -30,6 +30,7 @@ PENDING = "Send unconfirmed. Keep the original prop selected and click Check Pen
 _windows = []
 _adopt_record = None
 _confirm_scope = None
+_abandon_scope = None
 
 
 @dataclass(frozen=True)
@@ -51,10 +52,11 @@ class NewProp:
 
 
 def cancel():
-    global _adopt_record, _confirm_scope
+    global _adopt_record, _confirm_scope, _abandon_scope
     _windows.clear()
     _adopt_record = None
     _confirm_scope = None
+    _abandon_scope = None
 
 
 def selected_is_new(host):
@@ -343,6 +345,37 @@ def _uncertain(request):
     return LinkError(PENDING + "\nRecovery folder  " + direct_wire.ticket_dir(request["ticket"]))
 
 
+def _recovery_notice(request, result):
+    return ("Send unconfirmed. Layout may have changed. " + str(result.get("reason", ""))
+            + "\nRecovery folder  " + direct_wire.ticket_dir(request["ticket"])
+            + "\nIf you discarded the failed Layout scene without saving, restart Layout in a fresh untitled empty scene and click Check Destinations.")
+
+
+def _abandonable(cards, request):
+    allowed, reasons = [], []
+    for card in cards:
+        try:
+            direct_wire.abandon_allowed(card, request)
+        except (OSError, ValueError) as error:
+            reasons.append(str(error))
+        else:
+            allowed.append(card)
+    return allowed, reasons
+
+
+def _abandon_preview(host, request, cards=None):
+    global _abandon_scope, _confirm_scope
+    candidates, reasons = _abandonable(_offers() if cards is None else cards, request)
+    _confirm_scope = None
+    _abandon_scope = (request["ticket"], request["mac"]) if candidates else None
+    _display(host, candidates)
+    if not candidates:
+        detail = "\n" + reasons[0] if reasons else ""
+        return _recovery_notice(request, direct_wire.receipt(request)) + detail
+    destination = _label(candidates[0]) if len(candidates) == 1 else "the intended new untitled Layout window"
+    return ("Review " + destination + ". If you discarded the failed Layout scene without saving, "
+            "click I Discarded the Failed Layout Scene. The recovery files will be kept.")
+
 
 def _reviewable(cards, request):
     allowed, reasons = [], []
@@ -356,17 +389,23 @@ def _reviewable(cards, request):
     return allowed, reasons
 
 def _pending_preview(host, request):
-    global _confirm_scope
+    global _confirm_scope, _abandon_scope
     result = direct_wire.receipt(request)
+    _abandon_scope = None
     if result and result.get("status") == "refused":
         return "Layout refused the first send. Click Check Pending Send or Cancel Pending Send to clear it."
+    if result and result.get("status") == "recovery" and direct_wire.abandoned(request):
+        return "The failed send was verified as abandoned. Click I Discarded the Failed Layout Scene to release its pending request."
     cards = _offers()
     original = [card for card in cards if _identity(card) == _identity(request)]
     if len(original) == 1:
         _confirm_scope = None
         _display(host, original)
         return "Check Pending Send in the original Layout window " + _label(original[0])
-    cards, reasons = _reviewable(cards, request)
+    eligible, reasons = _reviewable(cards, request)
+    if not eligible and result and result.get("status") == "recovery":
+        return _abandon_preview(host, request, cards)
+    cards = eligible
     _display(host, cards)
     _confirm_scope = (request["ticket"], request["mac"]) if cards else None
     if not cards:
@@ -500,6 +539,8 @@ def _finish(host, plan, request, result, *, committed=False, destination=None):
     if result.get("status") == "refused":
         direct_wire.finish(request)
         raise LinkError(str(result.get("reason", "Layout refused the addition")))
+    if result.get("status") == "recovery":
+        raise LinkError(_recovery_notice(request, result))
     if result.get("status") not in ("added", "confirmed"):
         raise _uncertain(request)
     current = _prepare(host, committed=request["ticket"] if committed else None)
@@ -550,6 +591,9 @@ def _confirm(host, request, window=""):
         result = _wait(check)
         if not result or result.get("status") != "confirmed":
             reason = (result or {}).get("reason")
+            if original and original.get("status") == "recovery":
+                detail = "\n" + str(reason) if reason else ""
+                raise LinkError(_recovery_notice(request, original) + detail)
             if reason:
                 raise LinkError(str(_uncertain(request)) + "\n" + str(reason))
             raise _uncertain(request)
@@ -566,11 +610,62 @@ def _cancel(request):
         direct_wire.finish(request)
         cancel()
         return "Layout refused the addition before changing the scene. No send pending. " + str(result.get("reason", ""))
+    if result and result.get("status") == "recovery":
+        raise LinkError(_recovery_notice(request, result))
     if direct_wire.cancel(request):
         direct_wire.finish(request)
         cancel()
         return "Cancelled before Layout began the addition."
     raise _uncertain(request)
+
+
+def _abandon(host, request, window):
+    global _abandon_scope
+    original = direct_wire.receipt(request)
+    if not original or original.get("status") != "recovery":
+        raise LinkError("Only a failed first send with an authenticated recovery receipt may be abandoned")
+    for item in host.items():
+        literal = (item.get("tags") or {}).get(object_link.TAG)
+        if literal:
+            try:
+                value = json.loads(literal)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, dict) and value.get("token") == request["ticket"]:
+                raise LinkError("The failed send has a native link. Verify it with Check Pending Send instead")
+    if direct_wire.abandoned(request):
+        direct_wire.complete_abandon(request)
+    else:
+        scope = (request["ticket"], request["mac"])
+        if _abandon_scope != scope:
+            return _abandon_preview(host, request)
+        cards, _ = _abandonable(_offers(), request)
+        previous = {_identity(card) for card in _windows if card}
+        if previous != {_identity(card) for card in cards}:
+            return "The Layout windows changed. " + _abandon_preview(host, request)
+        chosen = _choice(window)
+        if chosen is None:
+            raise LinkError("Choose the intended new untitled Layout window first")
+        card, = [candidate for candidate in cards if _identity(candidate) == _identity(chosen)]
+        prior = direct_wire.pending_abandon(card)
+        if prior:
+            # Supersede a read-only check. Authorization and completion each
+            # require its exact slot, so a late receipt cannot release the send.
+            direct_wire.finish(prior)
+        # The button explicitly acknowledges that the failed Layout scene
+        # was discarded without saving. It only triggers a read-only check.
+        check = direct_wire.new_abandon(card, request, acknowledged=True)
+        try:
+            result = _wait(check)
+            if not result or result.get("status") != "empty" or result.get("empty") is not True:
+                reason = (result or {}).get("reason", "Layout did not verify an empty untitled scene")
+                raise LinkError(_recovery_notice(request, original) + "\n" + str(reason))
+            direct_wire.complete_abandon(request, check)
+        finally:
+            direct_wire.finish(check)
+    folder = direct_wire.ticket_dir(request["ticket"])
+    cancel()
+    return "Failed send released. You can send again.\nRecovery files kept  " + folder
 
 
 def run(host, action, window="", *, launch=None):
@@ -588,9 +683,16 @@ def run(host, action, window="", *, launch=None):
                     return _pending_preview(host, pending)
                 if action == "directCancel":
                     return _cancel(pending)
+                if action == "directAbandon":
+                    return _abandon(host, pending, window)
+                original = direct_wire.receipt(pending)
+                if original and original.get("status") == "recovery":
+                    raise LinkError(_recovery_notice(pending, original))
                 raise _uncertain(pending)
             if action == "directConfirm":
                 return "No unconfirmed send to Layout."
+            if action == "directAbandon":
+                return "No failed first send is pending."
             if action == "directCancel":
                 cancel()
                 return "No send pending."

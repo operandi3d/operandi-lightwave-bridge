@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.4.1"
+version = "0.4.2"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]
@@ -198,6 +198,11 @@ command = "lwo_link.link action:directConfirm"
 section = "New Prop"
 label = "Cancel Pending Send"
 command = "lwo_link.link action:directCancel"
+
+[[panel.button]]
+section = "Failed First Send"
+label = "I Discarded the Failed Layout Scene"
+command = "lwo_link.link action:directAbandon"
 
 [[panel.button]]
 label = "Check Connection"
