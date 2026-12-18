@@ -20,6 +20,23 @@ def source(raw, ext):
     return os.path.normpath(name)
 
 
+def _verify_default_adaptive_settings(raw, key):
+    """The generated APS.Level map is disposable only with native defaults."""
+    from operandi_direct_apply import _items
+    items = _items(raw)
+    start = items[key.encode("ascii")]
+    end = min([index for index in items.values() if index > start] or [len(raw.splitlines())])
+    block = b" ".join(b"\n".join(raw.splitlines()[start:end]).split())
+    parameters = b" ".join(
+        b"{ %s 0 { VariantParameter 3 0 { ParameterValue %s 0 } } }" % (name, value)
+        for name, value in ((b"ObjectLevel", b"3"), (b"PolygonLevel", b"3"), (b"PolygonPixelSize", b"256")))
+    aps = b"{ APS Version 1 Method 0 { VParm " + parameters + b" } }"
+    expected = b"SubPatchLevel 3 3 APSDisplay " + aps + b" APSRender " + aps
+    if (block.count(b"SubPatchLevel ") != 1 or block.count(b"APSDisplay ") != 1 or
+            block.count(b"APSRender ") != 1 or expected not in block):
+        raise ValueError("Custom Layout subdivision levels require a saved revision")
+
+
 def selected(lw):
     return ["%08x" % int(item) for item in lw.LWInterfaceInfo().selected_items()]
 
@@ -281,6 +298,8 @@ class Update(object):
         data = None
         try:
             self.snapshot()
+            if mesh._load(self.live, "Current Layout copy").default_adaptive_levels:
+                _verify_default_adaptive_settings(self.before, self.key)
             data = mesh.merge(self.original, self.live, staged)
             wire.publish(self.new, data)
             self.published = True

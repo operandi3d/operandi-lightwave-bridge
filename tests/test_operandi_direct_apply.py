@@ -214,6 +214,8 @@ class NativeDefaultLayout(FakeLayout):
         self.camera_rotation = (0., 0., 0.)
         self.autoframe = autoframe
         self.damage_rotation = False
+        self.damage_finalize = False
+        self.finalize_calls = []
         self.materialize_content = False
 
     def first(self, kind, parent):
@@ -230,6 +232,8 @@ class NativeDefaultLayout(FakeLayout):
             return super().param(item, parameter, time)
         if item == CAMERA:
             values = (self.camera_position, self.camera_rotation, values[2], values[3])
+            if parameter == self.LWIP_POSITION:
+                return values[0]
         types = (self.LWIP_W_POSITION, self.LWIP_ROTATION_ITEM, self.LWIP_SCALING, self.LWIP_PIVOT)
         return values[types.index(parameter)]
 
@@ -249,6 +253,12 @@ class NativeDefaultLayout(FakeLayout):
         return b"".join(lines)
 
     def command(self, line):
+        if line.startswith("PositionByItemID "):
+            _, camera, x, y, z = line.split()
+            self.finalize_calls.append((camera, (float(x), float(y), float(z))))
+            if self.damage_finalize:
+                self.camera_rotation = (.1, 0., 0.)
+            return 1
         result = super().command(line)
         if line.startswith("LoadObject ") and self.autoframe:
             self.camera_position = (.5, .5, -3.559999942779541)
@@ -322,6 +332,7 @@ class DirectApplyTests(unittest.TestCase):
         self.assertEqual(target, "10000001")
         self.assertEqual(self.lw.selected, NEW)
         self.assertEqual(self.lw.loads, 1)
+        self.assertEqual(self.lw.finalize_calls, [("30000000", self.lw.camera_position)])
         verified = (self.root / "verified.lws").read_bytes()
         self.assertNotEqual([value for _, value in direct._camera_position_keys(original)],
                             [value for _, value in direct._camera_position_keys(verified)])
@@ -397,6 +408,7 @@ class DirectApplyTests(unittest.TestCase):
                     self.assertFalse((Path(folder) / "verified.lws").exists())
                 else:
                     self.assertEqual(change.apply(stage.read_bytes(), self.approve)[0], "10000001")
+                self.assertEqual(lw.finalize_calls, [])
 
     def test_fresh_camera_exception_refuses_other_pose_changes(self):
         self.lw = NativeDefaultLayout(self.root)
@@ -404,6 +416,22 @@ class DirectApplyTests(unittest.TestCase):
         with self.assertRaisesRegex(apply.RestoreError, "more than its default camera framing"):
             self.addition().apply(self.stage.read_bytes(), self.approve)
         self.assertFalse((self.root / "verified.lws").exists())
+
+    def test_fresh_camera_finalization_when_native_position_stays_at_default(self):
+        self.lw = NativeDefaultLayout(self.root, autoframe=False)
+        target, _, _ = self.addition().apply(self.stage.read_bytes(), self.approve)
+        self.assertEqual(target, "10000001")
+        self.assertEqual(self.lw.finalize_calls, [("30000000", (0., 0., -5.))])
+        self.assertEqual(self.lw.selected, NEW)
+
+    def test_fresh_camera_finalization_refuses_any_pose_change(self):
+        self.lw = NativeDefaultLayout(self.root)
+        self.lw.damage_finalize = True
+        with self.assertRaisesRegex(apply.RestoreError, "pose or selection during camera finalization"):
+            self.addition().apply(self.stage.read_bytes(), self.approve)
+        self.assertEqual(len(self.lw.finalize_calls), 1)
+        self.assertFalse((self.root / "verified.lws").exists())
+        self.assertTrue((self.root / "before.lws").exists())
 
     def test_fresh_scene_with_camera_only(self):
         self.lw = FakeLayout(scene=str(self.root / "Starter.lws"))

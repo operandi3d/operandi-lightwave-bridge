@@ -12,7 +12,7 @@ For a packaged preview, choose **System → Install Kit…** and open the `.opki
 
 ### Start with a model in Operandi
 
-On macOS with Layout 2025.0.5, try [Send to Layout](kits/lwo_link/README.md#send-one-new-prop-to-layout) for a new ordinary polygon prop. Set up the companion once. Select the mesh in Operandi and click **Kits → LWO Link → Send to Layout**. An authenticated, unambiguous running destination can receive the new prop directly. After confirmation, **Update Layout** reuses the same item.
+On macOS with Layout 2025.0.5, try [Send to Layout](kits/lwo_link/README.md#send-one-new-prop-to-layout) for a new polygon prop, including uniform SubDs and Catmull-Clark meshes. Set up the companion once. Select the mesh in Operandi and click **Kits → LWO Link → Send to Layout**. An authenticated, unambiguous running destination can receive the new prop directly. After confirmation, **Update Layout** reuses the same item.
 
 Static translation, rotation and positive scale are supported for a single ordinary prop. For assemblies, shear, custom pivots, mirrored or zero scale, skeletons or motion, use New Layout Scene.
 

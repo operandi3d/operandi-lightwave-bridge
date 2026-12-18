@@ -37,14 +37,14 @@ def _prop(points=_POINTS, faces=((0, 1, 2, 3),), assignments=(b"Paint",),
           names=_NAMES, uv_name=b"Atlas", corner=None, native=False, extra=b"",
           color=b"Red", smooth=0.0, image=b"Old.png", map_kind=b"TXUV",
           layer=0, layer_suffix=b"", map_attrs=_DEFAULT_ATTRS,
-          corner_attrs=None, point_map=True, pivot=(0., 0., 0.)):
+          corner_attrs=None, point_map=True, pivot=(0., 0., 0.), polygon_type=b"FACE"):
     uv_header = map_kind + struct.pack(">H", 2) + _string(uv_name)
     attrs = _chunk(b"VMPA", map_attrs) if native else b""
     parts = [
         _chunk(b"TAGS", b"".join(_string(name) for name in names)),
         _chunk(b"LAYR", struct.pack(">HH3f", layer, 0, *pivot) + _string(b"Prop") + layer_suffix),
         _chunk(b"PNTS", b"".join(struct.pack(">3f", *point) for point in points)),
-        _chunk(b"POLS", b"FACE" + b"".join(
+        _chunk(b"POLS", polygon_type + b"".join(
             struct.pack(">%dH" % (len(face) + 1), len(face), *face) for face in faces)),
         _chunk(b"PTAG", b"SURF" + b"".join(
             struct.pack(">HH", face, names.index(name)) for face, name in enumerate(assignments))),
@@ -67,6 +67,35 @@ class LiveMeshTests(unittest.TestCase):
         with self.assertRaises(ValueError) as result:
             yield
         self.assertIn(reason, str(result.exception))
+
+    def test_subdivision_type_changes_and_readback(self):
+        face = _prop()
+        for kind in (b"PTCH", b"SUBD"):
+            with self.subTest(kind=kind):
+                subdivided = _prop(polygon_type=kind)
+                result = merge(face, face, subdivided)
+                verify_mesh(subdivided, result)
+                with self._refuses("polygon type"):
+                    verify_mesh(face, result)
+                verify_mesh(face, merge(subdivided, result, face))
+                with self._refuses("polygon type"):
+                    merge(face, subdivided, face)
+
+    def test_layout_regenerates_only_its_default_adaptive_level_map(self):
+        def adaptive(value=3.0, point=0, name=b"APS.Level"):
+            return (_chunk(b"VMPA", _DEFAULT_ATTRS) +
+                    _chunk(b"VMAD", b"APSL" + struct.pack(">H", 1) + _string(name) +
+                           struct.pack(">HHf", point, 0, value)))
+        for kind in (b"PTCH", b"SUBD"):
+            original = _prop(polygon_type=kind)
+            generated = _prop(polygon_type=kind, extra=adaptive())
+            verify_mesh(original, generated)
+            verify_mesh(_prop(), merge(original, generated, _prop()))
+            for invalid in (adaptive(value=4.0), adaptive(point=1), adaptive(name=b"Artist")):
+                with self.assertRaises(ValueError):
+                    verify_mesh(original, _prop(polygon_type=kind, extra=invalid))
+        with self.assertRaises(ValueError):
+            verify_mesh(_prop(), _prop(extra=adaptive()))
 
     def test_topology_and_seam_replace_mesh_with_live_shading_intact(self):
         source = _prop()

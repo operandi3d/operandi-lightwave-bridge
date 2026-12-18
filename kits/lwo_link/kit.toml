@@ -5,7 +5,7 @@
 [kit]
 id = "lwo_link"
 name = "LWO Link"
-version = "0.4.3"
+version = "0.4.4"
 api_version = 2
 licence = "GPL-3.0-or-later"
 authors = ["Operandi contributors"]

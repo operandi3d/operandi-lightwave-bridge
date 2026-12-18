@@ -28,6 +28,9 @@ class ModelHost(Host):
         super().export_file(path, format, items, local)
         mesh = self.meshes[items[0]]
         data = Path(path).read_bytes()[12:]
+        if "polygon_type" in mesh:
+            data = b"".join(chunk(c.id, mesh["polygon_type"] + c.data[4:])
+                            if c.id == b"POLS" else c.raw for c in lwo3.read(data))
         if "uv" in mesh:
             data += chunk(b"VMAD", b"TXUV\0\2" + string(b"UV")
                           + struct.pack(">HHff", 0, 0, mesh["uv"], 0.5))
@@ -105,6 +108,18 @@ class OpenModelTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         with self.assertRaisesRegex(LinkError, "new Layout object"):
             plan.next_link(self.path, self.shot)
+
+    def test_uniform_subdivision_toggle_is_a_topology_update(self):
+        self.create()
+        for kind in (b"PTCH", b"SUBD"):
+            with self.subTest(kind=kind):
+                self.mesh["polygon_type"] = kind
+                before = self.snapshot()
+                plan = self.prepare()
+                self.assertTrue(plan.topology)
+                self.assertEqual(plan.changed, ("geometry",))
+                self.assertEqual([c.data[:4] for c in lwo3.Object(plan.data).chunks if c.id == b"POLS"], [kind])
+                self.assertEqual(before, self.snapshot())
 
     def test_uv_edit_and_face_split(self):
         self.mesh["uv"] = .25

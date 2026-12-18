@@ -150,6 +150,21 @@ class FakeLayout:
         return "-op-" in path and not path.endswith("-before.lwo")
 
 
+class AdaptiveSettingsTests(unittest.TestCase):
+    def test_only_default_settings_for_the_linked_object(self):
+        settings = b"SubPatchLevel 3 3\n"
+        aps = b"{ APS\nVersion 1\nMethod 0\n{ VParm\n"
+        for name, level in ((b"ObjectLevel", b"3"), (b"PolygonLevel", b"3"), (b"PolygonPixelSize", b"256")):
+            aps += b"{ %s\n0\n{ VariantParameter\n3\n0\n{ ParameterValue\n%s\n0\n}\n}\n}\n" % (name, level)
+        aps += b"}\n}\n"
+        settings += b"APSDisplay\n" + aps + b"APSRender\n" + aps
+        raw = b"LWSC\n8\nLoadObjectLayer 1 10000000 Prop.lwo\n" + settings
+        raw += b"LoadObjectLayer 1 10000001 Other.lwo\n" + settings.replace(b"SubPatchLevel 3 3", b"SubPatchLevel 4 3")
+        operandi_apply._verify_default_adaptive_settings(raw, "10000000")
+        with self.assertRaisesRegex(ValueError, "Custom Layout subdivision levels"):
+            operandi_apply._verify_default_adaptive_settings(raw, "10000001")
+
+
 class ApplyTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

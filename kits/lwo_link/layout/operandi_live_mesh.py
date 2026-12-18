@@ -79,8 +79,9 @@ def _index(index):
 
 def _faces(body, point_count):
     src = _Reader(body)
-    if src.take(4) != b"FACE":
-        raise ValueError("Use ordinary FACE polygons for live updates")
+    kind = src.take(4)
+    if kind not in (b"FACE", b"PTCH", b"SUBD"):
+        raise ValueError("Unsupported polygon type for live Layout transfers")
     faces = []
     while not src.done():
         count = src.word()
@@ -92,7 +93,7 @@ def _faces(body, point_count):
         faces.append(face)
     if not faces:
         raise ValueError("The live prop needs at least one face")
-    return faces
+    return kind, faces
 
 
 def _assignments(body, faces, tags):
@@ -148,6 +149,7 @@ class _Prop(object):
         self.layer = None
         self.points = None
         self.faces = None
+        self.polygon_type = None
         self.bounds = None
         self.assignments = None
         self.tags = None
@@ -158,10 +160,36 @@ class _Prop(object):
         self.maps = {}
         self.map_chunks = OrderedDict()
         self.map_attrs = {}
+        self.default_adaptive_levels = False
         self.mesh_records = {}
         self._read(data)
 
+    def _read_default_adaptive_levels(self, kind, body, attrs):
+        """Recognize Layout's regenerated, uniform default per-face APS map."""
+        src = _Reader(body)
+        if (self.default_adaptive_levels or kind != b"VMAD" or
+                self.polygon_type not in (b"PTCH", b"SUBD") or
+                attrs != _DEFAULT_MAP_ATTRIBUTES or src.take(4) != b"APSL" or
+                src.word() != 1 or src.name() != b"APS.Level"):
+            raise ValueError("Unsupported adaptive subdivision level map")
+        entries = {}
+        while not src.done():
+            point, face = src.index(), src.index()
+            if (face >= len(self.faces) or face in entries or point != self.faces[face][0]
+                    or src.floats(1) != (3.0,)):
+                raise ValueError("Custom adaptive subdivision levels require a saved revision")
+            entries[face] = point
+        if len(entries) != len(self.faces):
+            raise ValueError("Incomplete adaptive subdivision level map")
+        # Native PTCH/SUBD evaluation regenerates every default level from
+        # the shot settings, which the scene comparator preserves exactly.
+        # Do not carry obsolete face indices into a replacement cage.
+        self.default_adaptive_levels = True
+
     def _read_map(self, kind, body, raw, attrs):
+        if body[:4] == b"APSL":
+            self._read_default_adaptive_levels(kind, body, attrs)
+            return
         src = _Reader(body)
         if src.take(4) != b"TXUV" or src.word() != 2:
             raise ValueError("Only two-dimensional TXUV mesh maps support live updates")
@@ -201,7 +229,7 @@ class _Prop(object):
                 raise ValueError("Orphaned LWO3 map attributes")
             if kind in (b"LAYR", b"PNTS", b"POLS", b"BBOX", b"PTAG", b"TAGS", b"OTAG"):
                 if kind in seen:
-                    raise ValueError("Only a single-layer prop with one FACE block supports "
+                    raise ValueError("Only a single-layer prop with one polygon type supports "
                                      "live updates (duplicate %r)" % kind)
                 seen.add(kind)
             if kind in _MESH and self.layer is None:
@@ -225,7 +253,7 @@ class _Prop(object):
                 self.points = [src.floats(3) for _ in range(len(body) // 12)]
                 self.mesh_records[kind] = raw
             elif kind == b"POLS" and self.points:
-                self.faces = _faces(body, len(self.points))
+                self.polygon_type, self.faces = _faces(body, len(self.points))
                 self.mesh_records[kind] = raw
             elif kind == b"BBOX" and self.points and len(body) == 24:
                 self.bounds = _Reader(body).floats(6)
@@ -281,6 +309,7 @@ def _load(data, role):
 def _compare_mesh(expected, actual, context):
     for name, attribute in (("layer name, index or pivot", "layer"),
                             ("point positions or order", "points"),
+                            ("polygon type", "polygon_type"),
                             ("polygon topology or winding", "faces"),
                             ("face surface assignments", "assignments"),
                             ("UV maps or per-corner seams", "maps")):

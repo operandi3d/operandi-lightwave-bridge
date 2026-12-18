@@ -767,6 +767,36 @@ class Addition(object):
                 # native object. Do not assume the original shading survived.
                 raise ValueError("An existing Layout object changed during addition")
 
+    def _finalize_default_camera(self, before, verified_poses):
+        """Mark the approved native framing as the camera's current position."""
+        self.check()
+        info = self.lw.LWItemInfo()
+        camera = info.first(self.lw.LWI_CAMERA, None)
+        if not camera or "%08x" % int(camera) != "30000000":
+            raise ValueError("Cannot verify Layout's default camera identity")
+        poses = pose_samples(self.lw)
+        if any(poses.get(key) != rows for key, rows in verified_poses.items()):
+            raise ValueError("Layout changed a verified pose before camera finalization")
+        position = tuple(info.param(camera, self.lw.LWIP_POSITION, self.frame))
+        if (position != poses["30000000"][0] or any(math.isnan(value) or math.isinf(value) for value in position)
+                or not all(_same_channel(value, wanted) for (_, value), wanted in zip(_camera_position_keys(before), position))):
+            raise ValueError("Cannot verify the exact current default camera position")
+        if apply.selected(self.lw) != self.previous:
+            raise ValueError("Layout changed the selection before camera finalization")
+        # An explicit, identical PositionByItemID prevents Layout from
+        # repeatedly framing this fresh default camera on later replacements.
+        # It names the camera directly, so no selection or key edit is needed.
+        argument = "30000000 " + " ".join(format(value, ".17g") for value in position)
+        apply.command(self.lw, "PositionByItemID", argument)
+        apply.command(self.lw, "RefreshNow")
+        self.check()
+        if apply.selected(self.lw) != self.previous or pose_samples(self.lw) != poses:
+            raise ValueError("Layout changed a verified pose or selection during camera finalization")
+        after = self.snapshot("camera-finalized.lws")
+        if after != before:
+            raise ValueError("Layout changed the verified scene during camera finalization")
+        return after
+
     def apply(self, staged, authorize, placement=None, import_scene=None):
         prop = mesh._load(staged, "Staged model")
         if prop.layer[0] != 0:
@@ -844,6 +874,10 @@ class Addition(object):
             _verify_live_placement(self.lw, target, prop.layer[1], placement)
             if placement is not None:
                 _verify_world_points(self.lw, target, prop, placement)
+            if fresh_native:
+                after = self._finalize_default_camera(after, current_poses)
+                if fresh_content is not None and content_directory(self.lw) != fresh_content:
+                    raise ValueError("Layout's content directory changed during camera finalization")
             wire.publish(self.after, after)
             if wire.read(self.after) != after or wire.read(self.model) != staged:
                 raise ValueError("The verified scene or staged model changed")
