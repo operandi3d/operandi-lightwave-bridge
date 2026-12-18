@@ -1,5 +1,6 @@
 """Verified first-send transactions over a small generated Layout model."""
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -11,19 +12,18 @@ import operandi_apply as apply
 OLD, NEW, CAMERA = 0x10000000, 0x10000001, 0x30000000
 
 
-def motion():
+def motion(position=(0., 0., 0.), pivot=(0., 0., 0.)):
     rows = [b"ObjectMotion\nNumChannels 9\n"]
-    for i in range(9):
-        rows.append(b"Channel %d\n{ Envelope\n  1\n  Key %d 0 0 0 0 0 0 0 0\n}\n" %
-                    (i, int(i >= 6)))
-    rows.extend((b"RotationOrder 3\nPivotPosition 0 0 0\nPivotRotation 0 0 0\n",
+    for i, value in enumerate(position + (0., 0., 0., 1., 1., 1.)):
+        rows.append(b"Channel %d\n{ Envelope\n  1\n  Key %.17g 0 0 0 0 0 0 0 0\n}\n" % (i, value))
+    rows.extend((b"RotationOrder 3\nPivotPosition %.17g %.17g %.17g\nPivotRotation 0 0 0\n" % pivot,
                  b"Plugin PrimitiveHandler 1 MeshPrimitive\nEndPlugin\n\n"))
     return b"".join(rows)
 
 
 class FakeLayout:
     LWI_OBJECT, LWI_LIGHT, LWI_CAMERA, LWI_BONE = 1, 2, 3, 4
-    LWIP_W_POSITION, LWIP_ROTATION_ITEM, LWIP_SCALING, LWIP_PIVOT = range(4)
+    LWIP_POSITION, LWIP_W_POSITION, LWIP_ROTATION_ITEM, LWIP_SCALING, LWIP_PIVOT = range(5)
     framesPerSecond, frameStart, frameEnd = 24, 0, 60
 
     class ObjectInfo:
@@ -50,6 +50,9 @@ class FakeLayout:
         self.fail_import_mesh = False
         self.loads = 0
         self.extra_scene = b""
+        self.live_position_override = None
+        self.serialized_position_override = None
+        self.serialized_pivot_override = None
 
     def LWInterfaceInfo(self):
         return self
@@ -77,13 +80,27 @@ class FakeLayout:
         return min((item for item in self.paths if item > obj), default=None)
 
     def param(self, item, parameter, time):
-        return (float(self.camera), 0., 0.) if item == CAMERA else (0., 0., 0.)
+        if item == CAMERA:
+            return (float(self.camera), 0., 0.)
+        if parameter == self.LWIP_SCALING:
+            return (1., 1., 1.)
+        if parameter in (self.LWIP_POSITION, self.LWIP_W_POSITION, self.LWIP_PIVOT):
+            if item == NEW and parameter != self.LWIP_PIVOT and self.live_position_override is not None:
+                return self.live_position_override
+            return self.pivot(item)
+        return (0., 0., 0.)
+
+    def pivot(self, item):
+        return direct.mesh._load(self.live[item], "Fixture").layer[1]
 
     def snapshot(self):
         rows = [b"LWSC\n8\nCurrentFrame 17\n"]
         for item, name in sorted(self.paths.items()):
             rows.append(b"LoadObjectLayer 1 %08x %s\n" % (item, name.encode()))
-            rows.append(motion())
+            pivot = self.pivot(item)
+            position = self.serialized_position_override if item == NEW and self.serialized_position_override is not None else pivot
+            saved_pivot = self.serialized_pivot_override if item == NEW and self.serialized_pivot_override is not None else pivot
+            rows.append(motion(position, saved_pivot))
         rows.extend((b"AddCamera 30000000\nCameraMotion\n{ Envelope\n  Key " + self.camera + b" 0 0 0 0 0 0 0 0\n}\n",
                      b"CurrentObject %d\n" % sorted(self.paths).index(self.current) if self.current else b"",
                      b"CurrentCamera 0\nGridSize " + self.grid.encode() + b"\n"))
@@ -234,6 +251,56 @@ class DirectApplyTests(unittest.TestCase):
                 self.assertTrue((Path(root) / "before.lws").exists())
                 self.assertFalse((Path(root) / "verified.lws").exists())
                 self.assertEqual(lw.loads, 1)
+
+    def translated(self):
+        pivot = (2., 1., 3.)
+        points = ((2., 1., 3.), (3., 1., 3.), (3., 2., 3.), (2., 2., 3.))
+        data = _prop(points=points, pivot=pivot)
+        self.stage.write_bytes(data)
+        return pivot, data
+
+    def test_translated_prop_verifies_exact_layer_and_initial_placement(self):
+        pivot, data = self.translated()
+        target, _, _ = self.addition().apply(data, self.approve)
+        self.assertEqual(target, "10000001")
+        verified = (self.root / "verified.lws").read_bytes()
+        direct._validate_placement(verified, target, pivot)
+        direct.verify_import(data, self.lw.live[NEW])
+        self.assertEqual(self.lw.selected, CAMERA)
+        # Artist animation after the addition is welcome. A late receipt
+        # verifies exact mesh data, not the original placement again.
+        self.lw.live_position_override = (3., 1., 3.)
+        self.lw.serialized_position_override = (3., 1., 3.)
+        self.assertEqual(direct.verify_current(self.lw, str(self.root), target, lambda: True)[0], target)
+
+    def test_serialized_translation_compares_the_stored_f32_coordinate(self):
+        component, = struct.unpack(">f", struct.pack(">f", 1.2))
+        pivot = (2.125, component, 3.375)
+        rounded = (2.125, 1.2, 3.375)
+        direct._motion_identity(motion(rounded, rounded), pivot)
+        with self.assertRaisesRegex(ValueError, "transform"):
+            direct._motion_identity(motion((2.126, component, 3.375), pivot), pivot)
+
+    def test_wrong_translated_live_or_serialized_placement_stops_confirmation(self):
+        for attr in ("live_position_override", "serialized_position_override", "serialized_pivot_override"):
+            with self.subTest(attr=attr), tempfile.TemporaryDirectory() as root:
+                _, data = self.translated()
+                (Path(root) / "model.lwo").write_bytes(data)
+                lw = FakeLayout(self.before)
+                setattr(lw, attr, (9., 1., 3.))
+                change = direct.Addition(lw, root, lambda: True)
+                with self.assertRaisesRegex(apply.RestoreError, "placement|transform|pivot"):
+                    change.apply(data, self.approve)
+                self.assertFalse((Path(root) / "verified.lws").exists())
+                self.assertTrue((Path(root) / "before.lws").exists())
+                self.assertEqual(lw.loads, 1)
+
+    def test_nonfinite_pivot_refuses_before_load(self):
+        data = _prop(pivot=(float("inf"), 0., 0.))
+        self.stage.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "Nonfinite"):
+            self.addition().apply(data, self.approve)
+        self.assertEqual(self.lw.loads, 0)
 
     def test_changed_live_prop_prevents_delayed_confirmation(self):
         target, _, _ = self.addition().apply(self.stage.read_bytes(), self.approve)

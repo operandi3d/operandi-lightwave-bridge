@@ -1,5 +1,6 @@
 """Direct Send to Layout, using actual authenticated files and a fake host."""
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
@@ -7,7 +8,7 @@ from unittest.mock import patch, Mock
 from host_recipe import HOST, run_recipe
 from test_open_model import ModelHost
 from test_revisions import PLAIN
-from lwo_link import direct_send as direct, object_link as link, open_layout, shot
+from lwo_link import direct_send as direct, layers, object_link as link, open_layout, open_model, shot
 from lwo_link.lwo3 import LinkError
 
 
@@ -18,6 +19,9 @@ class DirectHost(ModelHost):
     def __init__(self):
         super().__init__()
         self.active = False
+        self.translation = [0., 0., 0.]
+        self.shear = [0., 0., 0.]
+        self.evaluated_world = None
         self.choices = []
 
     def tag(self, item, kind):
@@ -28,8 +32,25 @@ class DirectHost(ModelHost):
 
     def anim_get(self, item):
         return dict(rig=[], joint=False, channels={},
-                    transform=dict(translation=[0., 0., 0.], rotation=[0., 0., 0.], scale=[1., 1., 1.]),
+                    transform=dict(translation=self.translation[:], rotation=[0., 0., 0.],
+                                   scale=[1., 1., 1.], shear=self.shear[:]),
                     pivot=dict(position=[0., 0., 0.], rotation=[0., 0., 0.]))
+
+    def scene_snapshot(self, matrices=None, transforms=False):
+        if transforms:
+            world = self.evaluated_world or [[1.,0.,0.,0.], [0.,1.,0.,0.], [0.,0.,1.,0.],
+                                             [*self.translation,1.]]
+            return {"meshes": [dict(id=entry["id"], world=world) for entry in self.items()]}
+        return super().scene_snapshot(matrices)
+
+    def export_file(self, path, format=None, items=None, local=False):
+        notes = super().export_file(path, format, items, local=True)
+        if not local and any(self.translation):
+            x, y, z = self.translation
+            pivot = struct.pack(">3f", x, y, -z)
+            model = Path(path)
+            model.write_bytes(layers.place(model.read_bytes(), [pivot]))
+        return notes
 
     def query(self, command, item=None, **args):
         if command == "operandi.tool.ready":
@@ -495,6 +516,51 @@ class DirectClientTests(unittest.TestCase):
         with self.assertRaisesRegex(LinkError, "authorized revision pair"):
             direct.adopt_revision(self.host, record)
 
+    def test_translated_first_send_retains_original_pivot_for_every_model_update(self):
+        self.host.translation = [.25, -.1, 2.]
+        self.offer()
+        self.patch(direct, "_wait", side_effect=self.receive)
+        self.assertIn("Sent Test Prop", self.send())
+        record = self.record()
+        pivot = struct.pack(">3f", .25, -.1, -2.)
+        self.assertEqual(record.pivots, [pivot.hex()])
+        self.assertEqual(layers.pivots(Path(record.object).read_bytes()), [pivot])
+        with self.assertRaises(open_model.Unchanged):
+            open_model.prepare(self.host, [self.item])
+        # Layout now owns item placement. Moving the source item doesn't
+        # silently move the live animated prop or change its geometry.
+        self.host.translation = [4., 5., 6.]
+        with self.assertRaises(open_model.Unchanged):
+            open_model.prepare(self.host, [self.item])
+        self.host.meshes[self.item]["points"][0] = (-.5, 0., 0.)
+        plan = open_model.prepare(self.host, [self.item])
+        self.assertEqual(plan.changed, ("geometry",))
+        self.assertEqual(layers.pivots(plan.data), [pivot])
+
+    def test_shear_and_unreported_evaluated_placement_refuse_before_request(self):
+        self.offer()
+        launch = Mock()
+        self.host.shear = [.25, 0., 0.]
+        with self.assertRaisesRegex(LinkError, "sheared"):
+            self.send(launch=launch)
+        self.host.shear = [0., 0., 0.]
+        self.host.evaluated_world = [[1.,0.,0.,0.], [.25,1.,0.,0.],
+                                     [0.,0.,1.,0.], [0.,0.,0.,1.]]
+        with self.assertRaisesRegex(LinkError, "evaluated placement"):
+            self.send(launch=launch)
+        self.assertFalse(self.wire.pending_requests())
+        self.assertNotIn(link.TAG, self.host.tags[self.item])
+        launch.assert_not_called()
+
+    def test_translation_that_loses_model_precision_is_refused(self):
+        self.offer()
+        self.host.translation = [1e9, 0., 0.]
+        launch = Mock()
+        with self.assertRaisesRegex(LinkError, "precision"):
+            self.send(launch=launch)
+        launch.assert_not_called()
+        self.assertFalse(self.wire.pending_requests())
+
     def test_invalid_selection_and_unsupported_mesh_avoid_remote_mutation(self):
         self.offer()
         self.host.selected = []
@@ -541,12 +607,16 @@ assert plan.item==item and plan.name=="Direct Prop" and plan.data[:4]==b"FORM"
 assert (op.history(),op.items())==before
 ''')
 
-    def test_authenticated_addition_native_undo_redo_and_reopen(self):
+    def test_translated_authenticated_addition_native_undo_redo_and_reopen(self):
         run_recipe(self, '''
-import sys
-from lwo_link import direct_send as direct, open_layout, object_link as link
+import sys, struct
+from lwo_link import direct_send as direct, layers, open_layout, object_link as link
 from unittest.mock import patch
-item=op.put_items([{"name":"Direct Prop", "points":[[0,0,0],[1,0,0],[0,1,0]],"polygons":[[0,1,2]]}])[0]
+item=op.put_items([{"name":"Direct Prop", "points":[[0,0,0],[1,0,0],[0,.2,0]],"polygons":[[0,1,2]],"position":[.1,-.2,3.]}])[0]
+world=root/"World expected.lwo"
+op.export_file(world,format="lwo3",items=[item],local=False)
+pivot=layers.pivots(world.read_bytes())[0]
+assert pivot==struct.pack(">3f",.1,-.2,-3.),pivot
 transport=direct.direct_wire
 inbox=root / "private-inbox"
 inbox.mkdir(mode=0o700)
@@ -574,6 +644,7 @@ with patch.object(op,"query",side_effect=gui_ready), patch.object(direct.sys,"pl
     record=link.selected_link(op)
     literal=record.to_json()
     assert record.targets==["10000001:1"] and len(op.history()["undo"])==len(previous["undo"])+1
+    assert record.pivots==[pivot.hex()] and layers.pivots(Path(record.object).read_bytes())==[pivot]
     op.undo()
     assert not op.tag(item,link.TAG)
     try:
@@ -586,14 +657,51 @@ with patch.object(op,"query",side_effect=gui_ready), patch.object(direct.sys,"pl
     assert op.tag(item,link.TAG)==literal
 (root/"link.json").write_text(literal)
 ''', 'scene_save', 'scene_load', '''
-from lwo_link import open_model, object_link as link
+from lwo_link import open_model, object_link as link, layers
 record=link.selected_link(op)
 assert record.to_json()==(root/"link.json").read_text()
 item=record.ids[0]
+try:
+    open_model.prepare(op,[item])
+except open_model.Unchanged:
+    pass
+else:
+    raise AssertionError("A translated prop changed on its first unchanged update")
 mesh=op.mesh_get(item)
 points=mesh["points"]
 points[0]=[-0.5,0,0]
 op.mesh_set(points,item=item)
 plan=open_model.prepare(op,[item])
 assert plan.record.targets==["10000001:1"] and plan.changed==("geometry",)
+assert layers.pivots(plan.data)==[bytes.fromhex(record.pivots[0])]
+''')
+
+    def test_native_shear_refuses_without_touching_history_or_request(self):
+        run_recipe(self, '''
+from lwo_link import direct_send as direct
+from unittest.mock import patch, Mock
+item=op.put_items([{"name":"Sheared Prop", "points":[[0,0,0],[1,0,0],[0,1,0]],"polygons":[[0,1,2]]}])[0]
+op.run("item.channel",item=item,name="shearXY",value=.25)
+assert op.scene_snapshot(transforms=True)["meshes"][-1]["world"][1][0]==.25
+before=op.history(),op.items(),op.mesh_get(item,data=True)
+transport=direct.direct_wire
+inbox=root/"private-inbox"
+inbox.mkdir(mode=0o700)
+transport.wire.inbox=lambda: str(inbox)
+original_query=op.query
+def gui_ready(command,*args,**kwargs):
+    if command=="operandi.tool.ready":
+        return True
+    return original_query(command,*args,**kwargs)
+launch=Mock()
+with patch.object(op,"query",side_effect=gui_ready),patch.object(direct.sys,"platform","darwin"):
+    try:
+        direct.run(op,"directSend",launch=launch)
+    except link.LinkError as error:
+        assert "sheared" in str(error) or "evaluated placement" in str(error),error
+    else:
+        raise AssertionError("A sheared prop was accepted")
+assert (op.history(),op.items(),op.mesh_get(item,data=True))==before
+assert not transport.pending_requests()
+launch.assert_not_called()
 ''')

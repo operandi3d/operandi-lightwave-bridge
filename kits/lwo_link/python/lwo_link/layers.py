@@ -6,11 +6,15 @@ its pivot, so the link puts the original file's pivot back: the LAYR
 pivot as it was, and that pivot added to each of the layer's points and
 its bounding box. Linked layers then line up with the original file.
 """
+import math
 import struct
 
-from .lwo3 import INVALID, LinkError, form, read
+from .lwo3 import INVALID, LinkError, Object, form, read
 
 LWO3 = b"LWO3"
+# Eight binary32 relative precision units, measured against the smallest
+# nonzero polygon edge. Translating must not erase small modeling details.
+PLACEMENT_RELATIVE_ERROR = 2 ** -20
 
 
 def verify_sources(host, ids):
@@ -104,6 +108,65 @@ def place(data, layer_pivots):
             body += c.raw
     return form(LWO3, bytes(body))
 
+
+
+def _point_rows(obj, kind):
+    chunks = [chunk.data for chunk in obj.chunks if chunk.id == kind]
+    if not chunks:
+        return []
+    if len(chunks) != 1 or len(chunks[0]) % 12:
+        raise LinkError("Cannot verify a translated object's coordinates")
+    return list(struct.iter_unpack(">3f", chunks[0]))
+
+
+def _face_vector(points, face):
+    # The oriented double area of a polygon, as a sum of fan triangles.
+    origin = points[face[0]]
+    relative = [tuple(a - b for a, b in zip(points[i], origin)) for i in face[1:]]
+    vectors = [(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0]) for a, b in zip(relative, relative[1:])]
+    return tuple(math.fsum(v[i] for v in vectors) for i in range(3))
+
+
+def verify_translation(local, placed, native_world=None):
+    """A direct prop keeps its fixed LWO pivot without losing local detail.
+
+    The native world export, when supplied at first send, independently
+    witnesses the file-space placement. Later local exports must preserve
+    the same pivot even when the artist edits the mesh or animates in Layout.
+    """
+    before, after = Object(local), Object(placed)
+    if list(before.layers) != [0] or list(after.layers) != [0]:
+        raise LinkError("A translated direct prop needs one ordinary layer")
+    pivot, = [struct.unpack(">3f", value) for value in pivots(placed)]
+    points, shifted = _point_rows(before, b"PNTS"), _point_rows(after, b"PNTS")
+    if len(points) != len(shifted) or not points:
+        raise LinkError("The translated model has different points")
+    relative = [tuple(a - b for a, b in zip(point, pivot)) for point in shifted]
+    faces = [face for block in before.layers[0].polygons for face in block]
+    distances = (math.dist(points[a], points[b]) for face in faces
+                 for a, b in zip(face, face[1:] + face[:1]))
+    shortest = min((length for length in distances if length > 0), default=0.)
+    limit = shortest * PLACEMENT_RELATIVE_ERROR
+    if not shortest or any(math.dist(a, b) > limit for a, b in zip(points, relative)):
+        raise LinkError("The Layout translation loses point precision. Use New Layout Scene")
+    seen = {}
+    for old, new in zip(points, shifted):
+        if seen.setdefault(new, old) != old:
+            raise LinkError("The Layout translation collapses distinct model points. Use New Layout Scene")
+    for face in faces:
+        a, b = _face_vector(points, face), _face_vector(relative, face)
+        if math.dist(a, b) > math.hypot(*a) * PLACEMENT_RELATIVE_ERROR:
+            raise LinkError("The Layout translation distorts a polygon. Use New Layout Scene")
+    if native_world is not None:
+        world = Object(native_world)
+        if any(world.hashes.get(key) != fingerprint for key, fingerprint in after.hashes.items()
+               if key != "geometry"):
+            raise LinkError("The native world export disagrees with the translated model")
+        for kind in (b"PNTS", b"BBOX"):
+            expected, actual = _point_rows(world, kind), _point_rows(after, kind)
+            if len(expected) != len(actual) or any(math.dist(a, b) > limit for a, b in zip(expected, actual)):
+                raise LinkError("The native world export disagrees with the translated model coordinates")
 
 def verify_base(host, ids, path):
     """The exporter reads evaluated meshes. A pose could otherwise replace

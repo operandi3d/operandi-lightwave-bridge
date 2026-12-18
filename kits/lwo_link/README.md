@@ -33,7 +33,7 @@ Save the native scene to keep the link. Each transfer covers the linked object, 
 
 ## Send one new prop to Layout
 
-**Mac Layout 2025.0.5 development preview.** [Enable the companion once](layout/README.md#enable-send-to-layout) and restart when replacing an older plug-in. For this preview select one committed, unparented polygon mesh with an identity item transform and pivot, no rig, morph, deformation, or image-dependent surface. Use New Layout Scene for transformed assemblies, animated objects or materials with external images.
+**Mac Layout 2025.0.5 development preview.** [Enable the companion once](layout/README.md#enable-send-to-layout) and restart when replacing an older plug-in. Select one committed, unparented polygon mesh with zero custom pivot, identity rotation and scale, and no rig, morph, deformation, shear or image-dependent surface. A static translation sets the initial Layout position and pivot when its exported coordinates preserve the shape. Later Update Layout changes the model geometry and UVs while preserving the Layout item's placement and animation. Use New Layout Scene for rotated, scaled or parented props, animated source objects, or materials with external images.
 
 This workflow requires a host build with the generic `operandi.tool.ready` query so that a live modeling tool or selection cannot be inadvertently committed by a send.
 

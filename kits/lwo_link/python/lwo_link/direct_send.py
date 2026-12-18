@@ -1,13 +1,16 @@
 """Send one new, committed prop to an authenticated Layout window."""
 import json
+import math
 import os
 from pathlib import Path
 import re
+import struct
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 
-from . import files, layout_setup, lwo3, materials, object_link, open_guard, open_model, revisions, shading
+from . import files, layers, layout_setup, lwo3, materials, object_link, open_guard, open_model, revisions, shading
 from .lwo3 import LinkError
 
 # Both endpoints use the exact installed transport and receipt definitions.
@@ -64,14 +67,42 @@ def _ready(host):
     return mark
 
 
-def _identity_placement(host, entry):
+def _static_placement(host, entry):
     animation = host.anim_get(entry["id"])
     transform, pivot = animation["transform"], animation["pivot"]
     if (entry.get("parent") is not None or animation["channels"] or animation.get("joint")
-            or any(transform["translation"]) or any(transform["rotation"])
-            or transform["scale"] != [1., 1., 1.]
-            or any(pivot["position"]) or any(pivot["rotation"])):
-        raise LinkError("Use New Layout Scene for parented, animated or transformed props")
+            or any(transform["rotation"]) or transform["scale"] != [1., 1., 1.]
+            or any(transform.get("shear", ())) or any(pivot["position"]) or any(pivot["rotation"])):
+        raise LinkError("Use New Layout Scene for parented, animated, rotated, scaled, sheared or pivoted props")
+    translation = transform["translation"]
+    if len(translation) != 3 or not all(math.isfinite(value) for value in translation):
+        raise LinkError("Cannot verify the prop's translation")
+    # The native snapshot's world matrix is its four columns, including
+    # translation. A target or transform stack can differ from anim_get.
+    expected = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [*translation, 1.]]
+    models = [mesh for mesh in host.scene_snapshot(transforms=True)["meshes"]
+              if mesh["id"] == entry["id"]]
+    if len(models) != 1 or models[0].get("world") != expected:
+        raise LinkError("Use New Layout Scene for props with unsupported evaluated placement")
+    return tuple(translation)
+
+
+def _translated_export(host, item, data):
+    # Read the actual native world export's file-space layer pivot. No
+    # assumption about axis conversion or handedness enters the link.
+    with tempfile.TemporaryDirectory(prefix=".layout-placement-") as folder:
+        path = Path(folder) / "World model.lwo"
+        notes = host.export_file(path, format="lwo3", items=[item], local=False) or []
+        world = path.read_bytes()
+    pivots = layers.pivots(world)
+    if len(pivots) != 1 or not any(struct.unpack(">3f", pivots[0])):
+        raise LinkError("The native world export did not preserve the prop's translation")
+    try:
+        placed = layers.place(data, pivots)
+    except (OverflowError, struct.error) as error:
+        raise LinkError("The prop translation exceeds Layout's coordinate precision") from error
+    layers.verify_translation(data, placed, world)
+    return placed, notes
 
 
 def _document_fingerprint(items, target):
@@ -118,11 +149,14 @@ def _prepare(host, committed=None):
     mark = _ready(host)
     item = entry["id"]
     open_model._editable(host, item)
-    _identity_placement(host, entry)
+    placement = _static_placement(host, entry)
     if not host.mesh_get(item)["polygons"]:
         raise LinkError("The selected mesh has no polygon faces to send")
     provisional = object_link.Link(ids=[item], pivots=[bytes(12).hex()])
     data, notes = object_link.export(host, provisional)
+    if any(placement):
+        data, world_notes = _translated_export(host, item, data)
+        notes = [*notes, *world_notes]
     incoming = lwo3.Object(data)
     open_model._plain(incoming)
     if _has_image_form(incoming):
@@ -135,7 +169,7 @@ def _prepare(host, committed=None):
     if losses:
         raise LinkError("The selected prop uses unsupported materials. " + " ".join(losses))
     native = materials.fingerprint(host, materials.used_tags(host, [item]))
-    if host.items() != items or _ready(host) != mark:
+    if host.items() != items or _static_placement(host, entry) != placement or _ready(host) != mark:
         raise LinkError("The Operandi document changed while checking the prop. Send again")
     return NewProp(item, str(entry["name"]), data, native, _document_fingerprint(items, item), mark)
 
@@ -218,10 +252,7 @@ def _destination(host, window, launch, *, recheck=False):
 
 def is_direct(record):
     """Recognize the private first-send workspace, not a user-supplied shot."""
-    # Match the private naming shape without touching any inbox, notably
-    # when a legacy saved-shot link is opened with no direct setup installed.
-    return any(parent.name == record.token and parent.parent.name == "direct-v1"
-               for parent in (Path(record.object).parent, Path(record.shot or "").parent))
+    return object_link.private_direct(record)
 
 
 def _revision(record):
@@ -451,8 +482,11 @@ def _verify_result(plan, request, result):
     target = result.get("target", "")
     if not isinstance(target, str) or not re.fullmatch(r"1[0-9a-f]{7}", target):
         raise _uncertain(request)
+    pivots = [value.hex() for value in layers.pivots(plan.data)]
+    if len(pivots) != 1:
+        raise _uncertain(request)
     record = object_link.Link(token=request["ticket"], ids=[plan.item], object=model,
-                              pivots=[bytes(12).hex()], targets=[target + ":1"],
+                              pivots=pivots, targets=[target + ":1"],
                               local=lwo3.inspect(plan.data), remote=lwo3.inspect(actual),
                               native_materials=plan.native_materials)
     object_link.attach(record, scene, batch, raw)

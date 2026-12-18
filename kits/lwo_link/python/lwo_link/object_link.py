@@ -11,7 +11,9 @@ in tests): the kit reads meshes and files and writes meshes and tags.
 """
 import json
 import os
+from pathlib import Path
 import shutil
+import struct
 import tempfile
 
 from . import files, layers, lwo3, materials, shading, shot
@@ -189,6 +191,12 @@ def detach(host):
     return "Detached. Files kept"
 
 
+
+def private_direct(record):
+    """Recognize the private direct workspace without opening the inbox."""
+    return any(parent.name == record.token and parent.parent.name == "direct-v1"
+               for parent in (Path(record.object).parent, Path(record.shot or "").parent))
+
 # -- the Operandi side as an LWO3 object ---------------------------------------
 
 def export(host, link):
@@ -208,7 +216,11 @@ def export(host, link):
             data = f.read()
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    data = layers.place(data, [bytes.fromhex(p) for p in link.pivots])
+    pivots = [bytes.fromhex(p) for p in link.pivots]
+    placed = layers.place(data, pivots)
+    if private_direct(link) and any(any(struct.unpack(">3f", pivot)) for pivot in pivots):
+        layers.verify_translation(data, placed)
+    data = placed
     expected = sum(len(host.mesh_get(id)["polygons"]) for id in link.ids)
     if layers.polygon_count(data) != expected:
         raise LinkError("Exported face count differs from the base mesh. Check the Mesh Stack and unsupported polygons")

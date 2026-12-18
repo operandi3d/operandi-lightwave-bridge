@@ -14,7 +14,7 @@ For a packaged preview, choose **System → Install Kit…** and open the `.opki
 
 On macOS with Layout 2025.0.5, try [Send to Layout](kits/lwo_link/README.md#send-one-new-prop-to-layout) for a new ordinary polygon prop. Set up the companion once. Select the mesh in Operandi and click **Kits → LWO Link → Send to Layout**. An authenticated, unambiguous running destination can receive the new prop directly. After confirmation, **Update Layout** reuses the same item.
 
-For assemblies, transformed items, skeletons or motion, use New Layout Scene.
+For assemblies, rotations, scaling, custom pivots, skeletons or motion, use New Layout Scene.
 
 1. Select your meshes and any cameras or lights you want. Choose **Kits → LWO Link → New Layout Scene…**. Pick a new `.lws` and choose **Linked base model**. [Check the other modes](kits/lwo_link/README.md#new-layout-scene) for a frozen shape, an editable skeleton or motion finished in Operandi. For a Mac batch render, use **Frame copies** to avoid the [MD Reader exit crash](kits/lwo_link/README.md#render-motion-finished-in-operandi).
 2. Click **Check New Scene**. Review the layers, placement parents, conversion notes and output paths, then **Write New Scene**. Save the Operandi document. Open the new shot in Layout.

@@ -7,6 +7,7 @@ from __future__ import absolute_import
 import math
 import os
 import re
+import struct
 
 import operandi_apply as apply
 import operandi_live_mesh as mesh
@@ -264,8 +265,8 @@ def verify_import(expected, actual):
     """Verify geometry, assignments, UVs and the exported material graph."""
     mesh.verify_mesh(expected, actual)
     old, new = mesh._load(expected, "Exported model"), mesh._load(actual, "Loaded model")
-    if old.layer[0] != 0 or old.layer[1] != (0., 0., 0.):
-        raise ValueError("Send a single ordinary object layer with a zero pivot")
+    if old.layer[0] != 0:
+        raise ValueError("Send a single ordinary layer-1 object")
     if old.clips != new.clips or set(old.surfaces) != set(new.surfaces):
         raise ValueError("Layout changed image clips or assigned materials")
     for name in old.surfaces:
@@ -275,9 +276,22 @@ def verify_import(expected, actual):
             _compare_forms(old.surfaces[name][4:], new.surfaces[name][4:], b"SURF")
 
 
-def _motion_identity(block):
-    # LoadObject should initialize all nine ordinary item channels at frame
-    # zero. The exported geometry already encodes the requested placement.
+def _same_pivot_coordinate(field, expected):
+    # LAYR stores f32 coordinates. Layout's text serializer may use a
+    # shorter decimal spelling of that same coordinate.
+    value = float(field)
+    if math.isinf(value) or math.isnan(value):
+        return False
+    try:
+        return struct.pack(">f", value) == struct.pack(">f", expected) or value == expected
+    except (OverflowError, struct.error):
+        return False
+
+
+def _motion_identity(block, pivot):
+    # LoadObject initializes the item's position and pivot to LAYR's origin,
+    # with the exported absolute points already in that coordinate system.
+    # All nine channels must have one initial key at frame zero.
     start = block.find(b"ObjectMotion\n")
     finish = block.find(b"RotationOrder", start)
     if start < 0 or finish < 0:
@@ -289,23 +303,41 @@ def _motion_identity(block):
         raise ValueError("Unexpected new Layout motion channels")
     for index, key in enumerate(keys):
         fields = key.split()
-        expected = 0.0 if index < 6 else 1.0
-        if len(fields) != 9 or float(fields[0]) != expected or float(fields[1]) != 0:
+        if len(fields) != 9 or float(fields[1]) != 0:
             raise ValueError("The imported prop has an unexpected transform")
-    for field in (b"PivotPosition", b"PivotRotation"):
-        values = _field(b"LWSC\n8\n" + block, field).split()
-        if len(values) != 3 or any(float(value) != 0 for value in values):
-            raise ValueError("The imported prop has an unexpected pivot")
+        if index < 3:
+            correct = _same_pivot_coordinate(fields[0], pivot[index])
+        else:
+            correct = float(fields[0]) == (0.0 if index < 6 else 1.0)
+        if not correct:
+            raise ValueError("The imported prop has an unexpected transform")
+    scene = b"LWSC\n8\n" + block
+    position = _field(scene, b"PivotPosition").split()
+    rotation = _field(scene, b"PivotRotation").split()
+    if (len(position) != 3 or not all(_same_pivot_coordinate(value, expected)
+                                     for value, expected in zip(position, pivot))
+            or len(rotation) != 3 or any(float(value) != 0 for value in rotation)):
+        raise ValueError("The imported prop has an unexpected pivot")
 
 
-def _validate_placement(after, key):
+def _validate_placement(after, key, pivot):
     lines = after.splitlines(True)
     start = _items(after)[key.encode("ascii")]
     # New prop has no bones and therefore terminates at another item record
     # or just before the following scene attributes. The first motion channels
     # and pivot values belong to the new object.
     end = next((i for i, line in _top_level(after) if i > start and _ITEM.match(line)), len(lines))
-    _motion_identity(b"".join(lines[start:end]))
+    _motion_identity(b"".join(lines[start:end]), pivot)
+
+
+def _verify_live_placement(lw, key, pivot):
+    info, item = lw.LWItemInfo(), apply._target(lw, key)
+    time = lw.LWInterfaceInfo().curTime
+    for parameter, expected in ((lw.LWIP_POSITION, pivot), (lw.LWIP_W_POSITION, pivot),
+                                (lw.LWIP_PIVOT, pivot), (lw.LWIP_ROTATION_ITEM, (0., 0., 0.)),
+                                (lw.LWIP_SCALING, (1., 1., 1.))):
+        if tuple(info.param(item, parameter, time)) != expected:
+            raise ValueError("The added Layout item's live placement differs from the staged layer")
 
 
 def restore_selection(lw, previous, hidden=None):
@@ -442,8 +474,8 @@ class Addition(object):
 
     def apply(self, staged, authorize):
         prop = mesh._load(staged, "Staged model")
-        if prop.layer[0] != 0 or prop.layer[1] != (0., 0., 0.):
-            raise ValueError("Send a single layer-1 prop without a pivot")
+        if prop.layer[0] != 0:
+            raise ValueError("Send a single ordinary layer-1 object")
         if wire.read(self.model) != staged:
             raise ValueError("The staged model changed")
         apply.source(self.model, ".lwo")
@@ -478,7 +510,8 @@ class Addition(object):
             after = self.snapshot("after.lws")
             if check_addition(before, after, self.model) != target:
                 raise ValueError("Scene copy and live Layout item identities disagree")
-            _validate_placement(after, target)
+            _validate_placement(after, target, prop.layer[1])
+            _verify_live_placement(self.lw, target, prop.layer[1])
             wire.publish(self.after, after)
             if wire.read(self.after) != after or wire.read(self.model) != staged:
                 raise ValueError("The verified scene or staged model changed")
