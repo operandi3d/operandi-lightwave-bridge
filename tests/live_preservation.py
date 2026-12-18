@@ -228,3 +228,34 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def check_prop_addition(before, after, new_path):
+    """QA for a generated single-layer prop inserted into a populated shot.
+
+    Return the new ID independently of selection. Require an exact match of
+    all prior lines outside the inserted mesh block. This is a fixture check,
+    not a runtime authorization to import arbitrary objects.
+    """
+    before, after, new_path = map(Path, (before, after, new_path))
+    old, new = _read_snapshot(before), _read_snapshot(after)
+    added = new.items.keys() - old.items.keys()
+    if len(added) != 1 or old.items.keys() - new.items.keys():
+        raise PreservationError("expected exactly one new item and all prior items")
+    key, = added
+    item = new.items[key]
+    uses = [identity for identity, record in new.items.items()
+            if record.reference and _same_path(
+                _reference_path(record.reference, after.parent), new_path)]
+    if not new_path.is_file() or item.layer != 1 or uses != [key]:
+        raise PreservationError("expected one use of the new model on layer 1")
+    prior = before.read_bytes().splitlines(keepends=True)
+    current = after.read_bytes().splitlines(keepends=True)
+    start = new.records[item.record_index].number - 1
+    end = start + len(current) - len(prior)
+    if end <= start or current[:start] + current[end:] != prior:
+        raise PreservationError("existing scene data changed outside the new prop")
+    block = [line.strip() for line in current[start:end] if line.strip()]
+    if block[-2:] != [b"Plugin PrimitiveHandler 1 MeshPrimitive", b"EndPlugin"]:
+        raise PreservationError("unexpected end of generated prop")
+    return key
