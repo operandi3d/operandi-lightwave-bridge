@@ -19,9 +19,8 @@ Needs an Operandi build with `operandi.export_file(items=...)` and
 
 ## Each Layout session
 
-In Layout, open **Utilities > Command Input** and run `Generic_OperandiBridge`
-(or choose **Operandi Bridge** from **Utilities > Additional**). The
-status line says "Operandi Bridge is on".
+In Layout, open **Utilities > Command Input** and run
+`Generic_OperandiBridge`. The status line says "Operandi Bridge is on".
 
 ## Use
 
