@@ -10,8 +10,8 @@ TICK_SECONDS = 1.0
 # A request Layout hasn't taken after this long means its companion isn't
 # running.
 WAIT_SECONDS = 5.0
-NOT_RUNNING = ("Layout hasn't picked this up. In Layout, choose Operandi Bridge "
-               "(see Kits > LightWave Bridge > Set Up Layout…).")
+NOT_RUNNING = ("Layout hasn't picked this up. In Layout, run Generic_OperandiBridge "
+               "in Utilities > Command Input.")
 
 _auto = None
 _timer = None
@@ -25,13 +25,16 @@ def _status(host, text):
 def start(kit):
     global _timer
     import operandi
-    _timer = operandi.every(TICK_SECONDS, _tick, label="LightWave Bridge", kit=kit)
+    # kit= takes the kit's id, not the object start() gets: given the
+    # object, every tick's hand-over failed without a word and automatic
+    # updates never ran (Jason's first test, 2026-12-24).
+    _timer = operandi.every(TICK_SECONDS, _tick, label="LightWave Bridge", kit=kit.id)
 
 
 def stop():
     global _timer, _auto
-    if _timer is not None and hasattr(_timer, "cancel"):
-        _timer.cancel()
+    if _timer is not None:
+        _timer.stop()
     _timer = _auto = None
 
 

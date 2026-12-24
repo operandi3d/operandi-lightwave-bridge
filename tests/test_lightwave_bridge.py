@@ -195,6 +195,42 @@ class AutoUpdateTests(Folders):
         self.assertEqual(self.requests(), [])
 
 
+class StartTests(unittest.TestCase):
+    """start(kit) must hand operandi.every the kit's id: the real every()
+    passes it to the app, which takes only text, and drops the tick
+    silently otherwise."""
+
+    def test_timer_gets_the_kit_id(self):
+        import lightwave_bridge
+        calls = []
+
+        class Timer:
+            def stop(self):
+                calls.append("stop")
+
+        def every(seconds, fn, label="Kit", kit=None):
+            if kit is not None and not isinstance(kit, str):
+                raise TypeError("kit must be the kit's id")
+            calls.append((seconds, fn, kit))
+            return Timer()
+
+        fake = types.SimpleNamespace(every=every)
+        kit = types.SimpleNamespace(id="lightwave_bridge", name="LightWave Bridge")
+        saved = sys.modules.get("operandi")
+        sys.modules["operandi"] = fake
+        try:
+            lightwave_bridge.start(kit)
+            lightwave_bridge.stop()
+        finally:
+            if saved is None:
+                sys.modules.pop("operandi")
+            else:
+                sys.modules["operandi"] = saved
+        self.assertEqual(calls[0][2], "lightwave_bridge")
+        self.assertIs(calls[0][1], lightwave_bridge._tick)
+        self.assertEqual(calls[1], "stop")
+
+
 class FakeLayout:
     """lwsdk as the companion uses it: objects with files, a selection and
     the three commands."""

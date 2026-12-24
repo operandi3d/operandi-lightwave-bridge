@@ -1,7 +1,7 @@
 """Operandi Bridge for LightWave Layout 2025.
 
-Add this file once with Utilities > Add Plugins. Then choose Operandi
-Bridge (Utilities > Plugins > Additional) once per Layout session: Layout
+Add this file once (Utilities > Command Input: AddPlugins <this file>).
+Then run Generic_OperandiBridge there once per Layout session: Layout
 then takes the meshes Operandi sends and reloads them when Operandi says
 they changed.
 
