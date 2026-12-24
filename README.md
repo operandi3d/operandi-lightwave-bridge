@@ -1,6 +1,10 @@
 # Operandi LightWave Bridge
 
-Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025. The LWO Link kit adds ten panels in Operandi. Three companion scripts in Layout create checkpoints, report changes and sample joint motion.
+Exchange objects and scene changes between [Operandi](https://github.com/operandi3d/operandi) and LightWave 3D 2025.
+
+**Start here:** the [LightWave Bridge](kits/lightwave_bridge/README.md) kit sends meshes to Layout and keeps them up to date as you model.
+
+The older LWO Link kit adds ten panels in Operandi. Three companion scripts in Layout create checkpoints, report changes and sample joint motion.
 
 **Development preview.** The kit requires an Operandi build with the matching `operandi.lwoLink` commands. Installing the kit alone cannot add format support to an older build. The Rust readers, writers, scene evaluation, MDD playback and host commands belong in Operandi.
 

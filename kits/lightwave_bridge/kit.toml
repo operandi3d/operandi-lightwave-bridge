@@ -1,0 +1,53 @@
+# UIC-03, UIC-105, UIC-116: the host's own panel fields and buttons.
+[kit]
+id = "lightwave_bridge"
+name = "LightWave Bridge"
+version = "0.1.0"
+api_version = 2
+licence = "GPL-3.0-or-later"
+authors = ["Operandi contributors"]
+description = "Send meshes to LightWave Layout and keep them up to date as you model."
+
+[python]
+path = "python"
+
+[[python.command]]
+name = "run"
+label = "LightWave Bridge"
+description = "Send the selected meshes to Layout, or update the ones already there."
+args = ["action"]
+
+[[menu]]
+path = "LightWave Bridge/Send to Layout"
+command = "lightwave_bridge.run action:send"
+
+[[menu]]
+path = "LightWave Bridge/Update Layout"
+command = "lightwave_bridge.run action:update"
+
+[[menu]]
+path = "LightWave Bridge/LightWave Bridge…"
+command = "layout.window hash:kit.lightwave_bridge.bridge"
+
+[[panel]]
+id = "bridge"
+label = "LightWave Bridge"
+status = "Select meshes and click Send to Layout."
+
+[[panel.field]]
+key = "auto"
+label = "Update Layout as I Model"
+kind = "check"
+default = true
+
+[[panel.button]]
+label = "Send to Layout"
+command = "lightwave_bridge.run action:send"
+
+[[panel.button]]
+label = "Update Layout"
+command = "lightwave_bridge.run action:update"
+
+[[panel.button]]
+label = "Reload All in Layout"
+command = "lightwave_bridge.run action:reload"
