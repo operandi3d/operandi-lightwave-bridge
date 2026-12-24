@@ -18,9 +18,9 @@ from . import messages
 
 TAG = "lightwave.object"
 MESH = "mesh"
-# Export notes that say a material setting didn't make it, or only
+# Export notes that say a setting or mesh map didn't make it, or only
 # roughly (Operandi's LWO3 export words them so).
-LOSSES = ("omitted", "approximated", "unsupported")
+LOSSES = ("omitted", "approximated", "unsupported", "not exported")
 # Characters a file name keeps; the rest become "_".
 UNSAFE = re.compile(r"[^A-Za-z0-9 ._()-]+")
 
@@ -136,7 +136,7 @@ def _losses(notes):
         print("LightWave Bridge: " + note)
     if not notes:
         return ""
-    return ". Some material settings didn't carry over (see Script Console)"
+    return ". Some settings didn't carry over (see Script Console)"
 
 
 def update(host, force=False):
