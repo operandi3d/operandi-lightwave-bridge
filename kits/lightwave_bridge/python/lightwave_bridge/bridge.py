@@ -18,6 +18,9 @@ from . import messages
 
 TAG = "lightwave.object"
 MESH = "mesh"
+# Export notes that say a material setting didn't make it, or only
+# roughly (Operandi's LWO3 export words them so).
+LOSSES = ("omitted", "approximated", "unsupported")
 # Characters a file name keeps; the rest become "_".
 UNSAFE = re.compile(r"[^A-Za-z0-9 ._()-]+")
 
@@ -72,15 +75,19 @@ def new_path(folder, name, taken):
         n += 1
 
 
-def write_object(host, item, path):
+def write_object(host, item, path, notes=None):
     """Export one mesh, in its world place, to path. Returns True when the
     file changed (a new file counts). Writes beside it first, then swaps
-    it in, so Layout never reads half a file."""
+    it in, so Layout never reads half a file. What the export lost goes
+    into notes, when given."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.stem + ".writing.lwo")
     try:
-        host.export_file(str(temp), format="lwo3", items=[item])
+        said = host.export_file(str(temp), format="lwo3", items=[item]) or []
+        if notes is not None:
+            notes.extend(n for n in said if any(w in n.lower() for w in LOSSES)
+                         and n not in notes)
         new = temp.read_bytes()
         if path.exists() and path.read_bytes() == new:
             return False
@@ -104,21 +111,32 @@ def send(host):
     meshes = selected_meshes(host)
     links = linked(host)
     folder = output_folder(host)
-    added, updated = [], []
+    added, updated, notes = [], [], []
     for mesh in meshes:
         path = links.get(mesh["id"])
         if path is None:
             path = str(new_path(folder, mesh["name"], links.values()))
             links[mesh["id"]] = path
             host.set_tag(mesh["id"], TAG, path)
-            write_object(host, mesh["id"], path)
+            write_object(host, mesh["id"], path, notes)
             added.append(path)
         else:
-            write_object(host, mesh["id"], path)
+            write_object(host, mesh["id"], path, notes)
             updated.append(path)
     messages.request("add", added + updated)
     count = len(meshes)
-    return "Sent %d mesh%s to Layout" % (count, "" if count == 1 else "es")
+    return "Sent %d mesh%s to Layout%s" % (count, "" if count == 1 else "es",
+                                           _losses(notes))
+
+
+def _losses(notes):
+    """Prints what didn't carry over to the Script Console; a hint for the
+    status line."""
+    for note in notes:
+        print("LightWave Bridge: " + note)
+    if not notes:
+        return ""
+    return ". Some material settings didn't carry over (see Script Console)"
 
 
 def update(host, force=False):

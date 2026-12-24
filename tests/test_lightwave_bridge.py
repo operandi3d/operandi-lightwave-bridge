@@ -1,4 +1,6 @@
 """LightWave Bridge kit, both sides, with stand-ins for Operandi and Layout."""
+import contextlib
+import io
 import json
 import os
 import sys
@@ -41,7 +43,7 @@ class FakeOperandi:
     def export_file(self, path, format=None, items=None, local=False, selected=False):
         assert format == "lwo3" and len(items) == 1
         Path(path).write_text("LWO3 " + self.meshes[items[0]]["shape"])
-        return []
+        return list(self.meshes[items[0]].get("notes", []))
 
     def history(self):
         return {"mark": self.mark, "undo": list(self.undo), "redo": list(self.redo)}
@@ -126,6 +128,27 @@ class SendTests(Folders):
     def test_unsafe_characters_leave_the_file_name(self):
         self.assertEqual(bridge.safe_name('a/b:c*"d'), "a_b_c_d")
         self.assertEqual(bridge.safe_name("..."), "Mesh")
+
+
+class NotesTests(Folders):
+    def test_lost_material_settings_are_reported_once(self):
+        host = FakeOperandi()
+        lost = "Red: Alpha omitted, LightWave's Principled BSDF has no matching input"
+        host.add(1, "Crate")
+        host.add(2, "Lid")
+        for id in (1, 2):
+            host.meshes[id]["notes"] = [lost, "Red: external Color image on UV map 'UV'"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            text = bridge.send(host)
+        self.assertIn("didn't carry over", text)
+        self.assertEqual(out.getvalue().count("Alpha omitted"), 1)
+        self.assertNotIn("external Color image", out.getvalue())
+
+    def test_nothing_lost_says_nothing(self):
+        host = FakeOperandi()
+        host.add(1, "Crate")
+        self.assertEqual(bridge.send(host), "Sent 1 mesh to Layout")
 
 
 class UpdateTests(Folders):
