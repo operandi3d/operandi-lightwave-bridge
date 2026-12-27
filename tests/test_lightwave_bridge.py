@@ -20,6 +20,9 @@ class FakeOperandi:
     def __init__(self):
         self.meshes = {}
         self.tag_values = {}
+        self.parents = {}
+        self.exported = []
+        self.puts = []
         self.mark, self.undo, self.redo = 0, [], []
         self.scene = {"name": "Robot.opscene", "path": None, "modified": False}
 
@@ -32,7 +35,8 @@ class FakeOperandi:
             tags = dict(self.tag_values.get(id, {}))
             if tag and tag not in tags:
                 continue
-            out.append({"id": id, "name": m["name"], "kind": "mesh", "parent": None,
+            out.append({"id": id, "name": m["name"], "kind": "mesh",
+                        "parent": self.parents.get(id),
                         "visible": True, "selected": m["selected"], "tags": tags})
         return out
 
@@ -40,8 +44,18 @@ class FakeOperandi:
         self.tag_values.setdefault(item, {})[kind] = value
         self.edit()
 
-    def export_file(self, path, format=None, items=None, local=False, selected=False):
-        assert format == "lwo3" and len(items) == 1
+    def put_items(self, entries, label="Put Items", instances=False):
+        for entry in entries:
+            assert set(entry) == {"item", "tags"}
+            self.tag_values.setdefault(entry["item"], {}).update(entry["tags"])
+        self.puts.append(label)
+        self.edit()
+        return [entry["item"] for entry in entries]
+
+    def export_file(self, path, format=None, items=None, local=False, selected=False,
+                    sync=True):
+        assert format == "lwo3" and len(items) == 1 and sync is False
+        self.exported.append(items[0])
         Path(path).write_text("LWO3 " + self.meshes[items[0]]["shape"])
         return list(self.meshes[items[0]].get("notes", []))
 
@@ -60,8 +74,53 @@ class FakeOperandi:
         return None
 
 
+class Watching(FakeOperandi):
+    """An Operandi with change events (operandi.on) and a progress window."""
+
+    def __init__(self, cancel_after=None):
+        super().__init__()
+        self.handlers = {}
+        self.steps = []
+        self.cancel_after = cancel_after
+
+    def on(self, kind, fn, items=None, what=None, kit=None):
+        self.handlers[kind] = fn
+        handlers = self.handlers
+
+        class Handle:
+            def close(self):
+                handlers.pop(kind, None)
+        return Handle()
+
+    def tell(self, kind, cause="edit", **event):
+        event.update(kind=kind, cause=cause)
+        self.handlers[kind](event)
+
+    def changed(self, id, *what, cause="edit"):
+        self.tell("item_changed", cause=cause, items=[{"id": id, "what": list(what)}])
+
+    def progress(self, title, total=None):
+        host = self
+
+        class Bar:
+            cancelled = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *error):
+                return False
+
+            def set(self, done, text=""):
+                host.steps.append(text)
+                if host.cancel_after is not None and len(host.steps) >= host.cancel_after:
+                    self.cancelled = True
+        return Bar()
+
+
 class Folders(unittest.TestCase):
     def setUp(self):
+        messages.forget()
         self.temp = tempfile.TemporaryDirectory()
         base = Path(self.temp.name)
         os.environ["OPERANDI_LIGHTWAVE_BRIDGE"] = str(base / "bridge")
@@ -77,11 +136,13 @@ class Folders(unittest.TestCase):
         self.temp.cleanup()
 
     def requests(self):
+        """The requests sent, taken and answered as Layout would."""
         folder = messages.root() / "inbox"
         out = []
         for p in sorted(folder.glob("*.json")):
             out.append(json.loads(p.read_text()))
             p.unlink()
+        messages.forget()
         return out
 
 
@@ -124,6 +185,31 @@ class SendTests(Folders):
         self.assertEqual(host.tag_values[1][bridge.TAG], first)
         self.assertIn("more polygons", Path(first).read_text())
         self.assertEqual(len(list(Path(first).parent.iterdir())), 1, "no stray files")
+
+    def test_new_meshes_are_tagged_in_one_edit(self):
+        host = FakeOperandi()
+        for n in range(1, 6):
+            host.add(n, "Part %d" % n)
+        bridge.send(host)
+        self.assertEqual(host.puts, ["Link to LightWave"])
+        self.assertEqual(len(host.undo), 1)
+        host.meshes[3]["shape"] = "changed"
+        bridge.send(host)
+        self.assertEqual(host.puts, ["Link to LightWave"], "no tags to set again")
+
+    def test_older_operandi_builds_still_send(self):
+        class Older(FakeOperandi):
+            put_items = None
+
+            def export_file(self, path, format=None, items=None, local=False,
+                            selected=False):
+                return FakeOperandi.export_file(self, path, format, items, sync=False)
+        host = Older()
+        host.add(1, "Body")
+        host.add(2, "Head")
+        self.assertEqual(bridge.send(host), "Sent 2 meshes to Layout")
+        self.assertEqual(sorted(host.exported), [1, 2])
+        self.assertEqual(len(host.undo), 2, "one tag per mesh")
 
     def test_unsafe_characters_leave_the_file_name(self):
         self.assertEqual(bridge.safe_name('a/b:c*"d'), "a_b_c_d")
@@ -216,6 +302,173 @@ class AutoUpdateTests(Folders):
         auto.tick(False)
         self.assertIsNone(auto.tick(False))
         self.assertEqual(self.requests(), [])
+
+
+class ChangesTests(Folders):
+    def sent(self, cancel_after=None):
+        host = Watching(cancel_after)
+        host.add(1, "Body")
+        host.add(2, "Head")
+        host.add(3, "Hat")
+        host.parents[3] = 2
+        bridge.send(host)
+        self.requests()
+        changes = bridge.Changes(host, "lightwave_bridge")
+        bridge.update(host, changes=changes)  # learns where it stands
+        host.exported.clear()
+        host.steps.clear()
+        return host, changes
+
+    def test_only_edited_meshes_are_exported(self):
+        host, changes = self.sent()
+        host.meshes[1]["shape"] = "body with a bevel"
+        host.changed(1, "mesh")
+        self.assertEqual(bridge.update(host, changes=changes), "Updated 1 mesh in Layout")
+        self.assertEqual(host.exported, [1], "the others aren't written again")
+        self.assertEqual(bridge.update(host, changes=changes), "Layout is up to date")
+        self.assertEqual(host.exported, [1])
+
+    def test_moving_a_parent_rewrites_what_is_under_it(self):
+        host, changes = self.sent()
+        host.changed(2, "transform")
+        bridge.update(host, changes=changes)
+        self.assertEqual(sorted(host.exported), [2, 3])
+
+    def test_settings_that_cant_change_the_export_are_ignored(self):
+        host, changes = self.sent()
+        host.changed(1, "visibility", "keys")
+        bridge.update(host, changes=changes)
+        self.assertEqual(host.exported, [])
+
+    def test_the_kits_own_edits_are_ignored(self):
+        host, changes = self.sent()
+        host.changed(1, "channels", cause="kit:lightwave_bridge")
+        bridge.update(host, changes=changes)
+        self.assertEqual(host.exported, [])
+
+    def test_a_material_change_rewrites_every_sent_mesh(self):
+        host, changes = self.sent()
+        host.tell("material_changed", materials=["Red"], layers=[])
+        bridge.update(host, changes=changes)
+        self.assertEqual(sorted(host.exported), [1, 2, 3])
+
+    def test_missed_events_or_a_new_scene_mean_writing_everything(self):
+        for kind in ("resync", "scene_loaded"):
+            host, changes = self.sent()
+            host.tell("scene_loaded" if kind == "scene_loaded" else "item_changed",
+                      **({} if kind == "scene_loaded" else {"items": []}))
+            if kind == "resync":
+                host.handlers["item_changed"]({"kind": "resync", "cause": "edit"})
+            bridge.update(host, changes=changes)
+            self.assertEqual(sorted(host.exported), [1, 2, 3], kind)
+
+    def test_without_events_every_mesh_is_compared(self):
+        host = FakeOperandi()
+        host.add(1, "Body")
+        bridge.send(host)
+        self.requests()
+        changes = bridge.Changes(host)
+        host.exported.clear()
+        self.assertEqual(bridge.update(host, changes=changes), "Layout is up to date")
+        self.assertEqual(bridge.update(host, changes=changes), "Layout is up to date")
+        self.assertEqual(host.exported, [1, 1])
+
+
+class ProgressTests(Folders):
+    def test_the_window_names_each_mesh_as_it_is_written(self):
+        host = Watching()
+        host.add(1, "Body")
+        host.add(2, "Head")
+        bridge.send(host)
+        self.assertEqual(host.steps, ["Writing Body (1 of 2)", "Writing Head (2 of 2)"])
+
+    def test_cancel_stops_before_the_next_mesh_and_sends_what_was_written(self):
+        host = Watching(cancel_after=1)
+        host.add(1, "Body")
+        host.add(2, "Head")
+        self.assertEqual(bridge.send(host), "Cancelled: sent 1 of 2 meshes to Layout")
+        self.assertEqual(host.exported, [1])
+        [req] = self.requests()
+        self.assertEqual([Path(o).name for o in req["objects"]], ["Body.lwo"])
+
+    def test_a_cancelled_update_keeps_the_rest_for_later(self):
+        host = Watching()
+        host.add(1, "Body")
+        host.add(2, "Head")
+        bridge.send(host)
+        self.requests()
+        changes = bridge.Changes(host)
+        bridge.update(host, changes=changes)
+        host.exported.clear()
+        host.steps.clear()
+        host.cancel_after = 1
+        for id in (1, 2):
+            host.meshes[id]["shape"] = "edited"
+            host.changed(id, "mesh")
+        bridge.update(host, changes=changes)
+        self.assertEqual(host.exported, [1])
+        host.cancel_after = None
+        self.requests()
+        bridge.update(host, changes=changes)
+        self.assertEqual(host.exported, [1, 2])
+
+
+class LayoutStageTests(Folders):
+    def obj(self, size):
+        path = Path(self.temp.name) / "Bike.lwo"
+        path.write_bytes(b"x" * size)
+        return str(path)
+
+    def test_waiting_then_loading_then_answered(self):
+        name = messages.request("update", [self.obj(2500000)])
+        sent = messages.sent[name]["time"]
+        self.assertEqual(messages.stage(sent + 1), "Waiting for Layout to take Bike (2.5 MB)")
+        (messages.root() / "inbox" / (name + ".json")).unlink()  # Layout took it
+        self.assertEqual(messages.stage(sent + 42),
+                         "Layout is loading Bike (2.5 MB): 42 s so far "
+                         "(Layout doesn't report how far along it is)")
+        self.assertTrue(messages.busy())
+        self.assertFalse(messages.not_running(sent + 600), "a long load isn't an alarm")
+        messages._write(messages.root() / "outbox", name, {"ok": True, "message": "Layout: updated 1"})
+        [reply] = messages.replies()
+        self.assertIn("seconds", reply)
+        self.assertFalse(messages.busy())
+        self.assertIsNone(messages.stage())
+
+    def test_untaken_for_five_seconds_means_layout_isnt_listening(self):
+        name = messages.request("add", [self.obj(10)])
+        sent = messages.sent[name]["time"]
+        self.assertFalse(messages.not_running(sent + 4))
+        self.assertTrue(messages.not_running(sent + 6))
+
+    def test_a_queued_request_behind_a_long_load_is_no_alarm(self):
+        first = messages.request("update", [self.obj(10)])
+        messages.request("update", [self.obj(10)])
+        (messages.root() / "inbox" / (first + ".json")).unlink()
+        self.assertFalse(messages.not_running(messages.sent[first]["time"] + 600))
+
+    def test_sizes_read_well(self):
+        self.assertEqual(messages.size_text(512), "512 bytes")
+        self.assertEqual(messages.size_text(1234567890), "1.2 GB")
+
+    def test_auto_update_waits_while_layout_is_still_loading(self):
+        host = FakeOperandi()
+        host.add(1, "Body")
+        bridge.send(host)  # not answered yet
+        auto = bridge.AutoUpdate(host)
+        host.meshes[1]["shape"] = "edited while Layout loads"
+        host.edit()
+        auto.tick()
+        self.assertIsNone(auto.tick(), "Layout is busy")
+        self.requests()  # Layout answers
+        self.assertEqual(auto.tick(), "Updated 1 mesh in Layout")
+
+    def test_the_reply_says_how_long_a_slow_load_took(self):
+        import lightwave_bridge
+        self.assertEqual(lightwave_bridge._answer({"message": "Layout: updated 1", "seconds": 47.6}),
+                         "Layout: updated 1 (took 48 s)")
+        self.assertEqual(lightwave_bridge._answer({"message": "Layout: updated 1", "seconds": 0.4}),
+                         "Layout: updated 1")
 
 
 class StartTests(unittest.TestCase):
