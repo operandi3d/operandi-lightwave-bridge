@@ -10,6 +10,7 @@ Operandi and Layout talk through two folders of small JSON files
 (messages.py): requests go to Layout's inbox and its replies come back
 in the outbox. The Layout side is layout/OperandiBridge.py.
 """
+import filecmp
 import os
 import re
 from pathlib import Path
@@ -88,8 +89,8 @@ def write_object(host, item, path, notes=None):
         if notes is not None:
             notes.extend(n for n in said if any(w in n.lower() for w in LOSSES)
                          and n not in notes)
-        new = temp.read_bytes()
-        if path.exists() and path.read_bytes() == new:
+        # Compared in pieces, so a big object isn't held in memory twice.
+        if path.exists() and filecmp.cmp(str(temp), str(path), shallow=False):
             return False
         os.replace(temp, path)
         return True
@@ -111,22 +112,66 @@ def send(host):
     meshes = selected_meshes(host)
     links = linked(host)
     folder = output_folder(host)
-    added, updated, notes = [], [], []
+    # Every new mesh gets its file first: each tag is an edit, and an
+    # edit between two exports makes Operandi evaluate the scene again.
     for mesh in meshes:
-        path = links.get(mesh["id"])
-        if path is None:
+        if mesh["id"] not in links:
             path = str(new_path(folder, mesh["name"], links.values()))
             links[mesh["id"]] = path
             host.set_tag(mesh["id"], TAG, path)
+    done, notes = [], []
+    with Progress(host, "Sending to Layout", len(meshes)) as bar:
+        for i, mesh in enumerate(meshes):
+            if bar.cancelled:
+                break
+            bar.writing(i, mesh["name"])
+            path = links[mesh["id"]]
             write_object(host, mesh["id"], path, notes)
-            added.append(path)
-        else:
-            write_object(host, mesh["id"], path, notes)
-            updated.append(path)
-    messages.request("add", added + updated)
-    count = len(meshes)
-    return "Sent %d mesh%s to Layout%s" % (count, "" if count == 1 else "es",
-                                           _losses(notes))
+            done.append(path)
+    messages.request("add", done)
+    text = "Sent %s to Layout" % _meshes(len(done))
+    if len(done) < len(meshes):
+        text = "Cancelled: sent %d of %s to Layout" % (len(done), _meshes(len(meshes)))
+    return text + _losses(notes)
+
+
+def _meshes(count):
+    return "%d mesh%s" % (count, "" if count == 1 else "es")
+
+
+class Progress:
+    """Operandi's progress window while meshes are written, one step per
+    mesh. Writing one mesh is a single export that can't report how far
+    along it is, so the window names the mesh being written, and Cancel
+    takes effect before the next one. Without a window nothing shows."""
+
+    def __init__(self, host, title, total):
+        self.host, self.title, self.total = host, title, total
+        self.bar = None
+        self.window = None
+
+    def __enter__(self):
+        make = getattr(self.host, "progress", None)
+        if make is not None and self.total:
+            try:
+                self.window = make(self.title, total=self.total)
+                self.bar = self.window.__enter__()
+            except Exception:
+                self.window = self.bar = None
+        return self
+
+    def __exit__(self, *error):
+        if self.window is not None:
+            self.window.__exit__(None, None, None)
+        return False
+
+    @property
+    def cancelled(self):
+        return bool(self.bar is not None and self.bar.cancelled)
+
+    def writing(self, index, name):
+        if self.bar is not None:
+            self.bar.set(index, "Writing %s (%d of %d)" % (name, index + 1, self.total))
 
 
 def _losses(notes):
@@ -139,28 +184,136 @@ def _losses(notes):
     return ". Some settings didn't carry over (see Script Console)"
 
 
-def update(host, force=False):
-    """Update Layout: rewrite every sent mesh whose export changed and ask
-    Layout to reload those. With force, reload them all."""
+def update(host, force=False, changes=None):
+    """Update Layout: rewrite the sent meshes whose export changed and ask
+    Layout to reload those. With changes (a Changes), only the meshes it
+    says were edited are exported; without, every sent mesh is. With
+    force, every sent mesh is reloaded."""
+    links = linked(host)
+    todo = list(links)
+    if changes is not None and not force:
+        todo = changes.take(links)
+    names = {i["id"]: i["name"] for i in host.items(tag=TAG)} if todo else {}
     changed = []
-    for item, path in linked(host).items():
-        if write_object(host, item, path) or force:
-            changed.append(path)
+    with Progress(host, "Updating Layout", len(todo)) as bar:
+        for i, item in enumerate(todo):
+            if bar.cancelled:
+                if changes is not None:
+                    changes.mark(todo[i:])
+                break
+            bar.writing(i, names.get(item, "mesh"))
+            if write_object(host, item, links[item]) or force:
+                changed.append(links[item])
     if not changed:
         return "Layout is up to date"
     messages.request("update", changed)
-    count = len(changed)
-    return "Updated %d mesh%s in Layout" % (count, "" if count == 1 else "es")
+    return "Updated %s in Layout" % _meshes(len(changed))
+
+
+class Changes:
+    """Which sent meshes were edited since they were last written, from
+    Operandi's change events (operandi.on). Until it has seen a write, or
+    after events were missed, it doesn't know, and every sent mesh is
+    exported and compared as before. So is it on an Operandi without
+    operandi.on."""
+
+    # Item changes that can change a mesh's export. "transform" and
+    # "hierarchy" move it in the world, so they count for the item's
+    # children too.
+    WHAT = {"mesh", "transform", "hierarchy", "name", "channels"}
+    MOVES = {"transform", "hierarchy"}
+
+    def __init__(self, host, kit_id=None):
+        self.host = host
+        self.kit = "kit:%s" % kit_id if kit_id else None
+        self.dirty = None
+        self.watching = []
+        on = getattr(host, "on", None)
+        if on is None:
+            return
+        try:
+            for kind, fn in (("item_changed", self._items), ("material_changed", self._all),
+                             ("scene_loaded", self._unknown)):
+                self.watching.append(on(kind, fn))
+        except Exception:
+            self.close()
+
+    def close(self):
+        for handle in self.watching:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        self.watching = []
+        self.dirty = None
+
+    def take(self, links):
+        """The sent meshes to write now, in links' order; forgets them."""
+        if self.dirty is None:
+            todo = list(links)
+        else:
+            todo = [i for i in links if i in self.dirty]
+        self.dirty = set() if self.watching else None
+        return todo
+
+    def mark(self, ids):
+        if self.dirty is not None:
+            self.dirty.update(ids)
+
+    def _skip(self, event):
+        if event.get("kind") == "resync":
+            self._unknown(event)
+            return True
+        return self.kit is not None and event.get("cause") == self.kit
+
+    def _unknown(self, event):
+        self.dirty = None
+
+    def _all(self, event):
+        if not self._skip(event):
+            self.mark(linked(self.host))
+
+    def _items(self, event):
+        if self._skip(event) or self.dirty is None:
+            return
+        moved = set()
+        for change in event.get("items") or []:
+            what = change.get("what") or []
+            what = {what} if isinstance(what, str) else set(what)
+            if what & self.WHAT:
+                self.dirty.add(change["id"])
+            if what & self.MOVES:
+                moved.add(change["id"])
+        if moved:
+            self.dirty.update(_below(self.host, moved))
+
+
+def _below(host, ids):
+    """Every item under any of ids."""
+    parent = {i["id"]: i.get("parent") for i in host.items()}
+    out = set()
+    for item in parent:
+        p = parent.get(item)
+        seen = set()
+        while p is not None and p not in seen:
+            if p in ids:
+                out.add(item)
+                break
+            seen.add(p)
+            p = parent.get(p)
+    return out
 
 
 class AutoUpdate:
     """Near-live updates: once the undo history has moved (an edit, an
     undo or a redo) and then stayed still for one tick, update Layout.
     Ticking does nothing otherwise, so a quiet scene costs one history read
-    a tick."""
+    a tick. While Layout is still loading what was sent before, it waits,
+    so a big object isn't written again and again while Layout chews."""
 
-    def __init__(self, host):
+    def __init__(self, host, changes=None):
         self.host = host
+        self.changes = changes
         self.sent = self.state()
         self.seen = self.sent
 
@@ -173,9 +326,9 @@ class AutoUpdate:
         mark = self.state()
         settled = mark == self.seen
         self.seen = mark
-        if not enabled or mark == self.sent or not settled:
+        if not enabled or mark == self.sent or not settled or messages.busy():
             return None
         self.sent = mark
         if not linked(self.host):
             return None
-        return update(self.host)
+        return update(self.host, changes=self.changes)
