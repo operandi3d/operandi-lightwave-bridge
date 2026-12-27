@@ -85,7 +85,7 @@ def write_object(host, item, path, notes=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.stem + ".writing.lwo")
     try:
-        said = host.export_file(str(temp), format="lwo3", items=[item]) or []
+        said = _export(host, temp, item) or []
         if notes is not None:
             notes.extend(n for n in said if any(w in n.lower() for w in LOSSES)
                          and n not in notes)
@@ -97,6 +97,31 @@ def write_object(host, item, path, notes=None):
     finally:
         if temp.exists():
             temp.unlink()
+
+
+def _export(host, path, item):
+    """One mesh to an LWO3 file. sync=False: Operandi doesn't force each
+    file onto the disk, which took most of the time of a big send; the
+    file is written again whenever the mesh changes. Operandi builds
+    without it take the plain call."""
+    try:
+        return host.export_file(str(path), format="lwo3", items=[item], sync=False)
+    except TypeError:
+        return host.export_file(str(path), format="lwo3", items=[item])
+
+
+def _tag_all(host, tags):
+    """Sets {item id: object path} as the link tags in one undo step
+    (put_items); one call per mesh on builds without it."""
+    if not tags:
+        return
+    put = getattr(host, "put_items", None)
+    if put is None:
+        for item, path in tags.items():
+            host.set_tag(item, TAG, path)
+        return
+    put([{"item": item, "tags": {TAG: path}} for item, path in tags.items()],
+        label="Link to LightWave")
 
 
 def selected_meshes(host):
@@ -112,13 +137,14 @@ def send(host):
     meshes = selected_meshes(host)
     links = linked(host)
     folder = output_folder(host)
-    # Every new mesh gets its file first: each tag is an edit, and an
-    # edit between two exports makes Operandi evaluate the scene again.
+    # Every new mesh gets its file first, all tagged in one edit: an edit
+    # between two exports makes Operandi evaluate the scene again.
+    new = {}
     for mesh in meshes:
         if mesh["id"] not in links:
             path = str(new_path(folder, mesh["name"], links.values()))
-            links[mesh["id"]] = path
-            host.set_tag(mesh["id"], TAG, path)
+            links[mesh["id"]] = new[mesh["id"]] = path
+    _tag_all(host, new)
     done, notes = [], []
     with Progress(host, "Sending to Layout", len(meshes)) as bar:
         for i, mesh in enumerate(meshes):

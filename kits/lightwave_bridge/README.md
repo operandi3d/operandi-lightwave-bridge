@@ -51,6 +51,12 @@ In Layout, open **Utilities > Command Input** and run
   (with Operandi's change events; older builds export and compare every
   sent mesh). Moving a parent counts for the meshes under it, and a
   material change counts for every sent mesh.
+- Meshes are written without forcing each file onto the disk first
+  (`export_file(sync=False)`), which took most of the time of a big send.
+  Each file still replaces the old one whole. A power cut right after a
+  send may lose a file; the next send or update writes it again. New
+  meshes get their link tags in one undo step. Operandi builds without
+  these features still work, more slowly.
 - **Update Layout as I Model** waits while Layout is still loading, then
   sends the latest edits in one go. With very big meshes, each update
   still freezes Operandi while it writes, so you may prefer to turn it

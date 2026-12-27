@@ -22,6 +22,7 @@ class FakeOperandi:
         self.tag_values = {}
         self.parents = {}
         self.exported = []
+        self.puts = []
         self.mark, self.undo, self.redo = 0, [], []
         self.scene = {"name": "Robot.opscene", "path": None, "modified": False}
 
@@ -43,8 +44,17 @@ class FakeOperandi:
         self.tag_values.setdefault(item, {})[kind] = value
         self.edit()
 
-    def export_file(self, path, format=None, items=None, local=False, selected=False):
-        assert format == "lwo3" and len(items) == 1
+    def put_items(self, entries, label="Put Items", instances=False):
+        for entry in entries:
+            assert set(entry) == {"item", "tags"}
+            self.tag_values.setdefault(entry["item"], {}).update(entry["tags"])
+        self.puts.append(label)
+        self.edit()
+        return [entry["item"] for entry in entries]
+
+    def export_file(self, path, format=None, items=None, local=False, selected=False,
+                    sync=True):
+        assert format == "lwo3" and len(items) == 1 and sync is False
         self.exported.append(items[0])
         Path(path).write_text("LWO3 " + self.meshes[items[0]]["shape"])
         return list(self.meshes[items[0]].get("notes", []))
@@ -175,6 +185,31 @@ class SendTests(Folders):
         self.assertEqual(host.tag_values[1][bridge.TAG], first)
         self.assertIn("more polygons", Path(first).read_text())
         self.assertEqual(len(list(Path(first).parent.iterdir())), 1, "no stray files")
+
+    def test_new_meshes_are_tagged_in_one_edit(self):
+        host = FakeOperandi()
+        for n in range(1, 6):
+            host.add(n, "Part %d" % n)
+        bridge.send(host)
+        self.assertEqual(host.puts, ["Link to LightWave"])
+        self.assertEqual(len(host.undo), 1)
+        host.meshes[3]["shape"] = "changed"
+        bridge.send(host)
+        self.assertEqual(host.puts, ["Link to LightWave"], "no tags to set again")
+
+    def test_older_operandi_builds_still_send(self):
+        class Older(FakeOperandi):
+            put_items = None
+
+            def export_file(self, path, format=None, items=None, local=False,
+                            selected=False):
+                return FakeOperandi.export_file(self, path, format, items, sync=False)
+        host = Older()
+        host.add(1, "Body")
+        host.add(2, "Head")
+        self.assertEqual(bridge.send(host), "Sent 2 meshes to Layout")
+        self.assertEqual(sorted(host.exported), [1, 2])
+        self.assertEqual(len(host.undo), 2, "one tag per mesh")
 
     def test_unsafe_characters_leave_the_file_name(self):
         self.assertEqual(bridge.safe_name('a/b:c*"d'), "a_b_c_d")
